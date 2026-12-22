@@ -1,0 +1,12 @@
+[
+ {"handle": "thepartnerkin", "title": "Partnerkin", "project": "market", "kind": "channel"},
+ {"handle": "thepartnerkin_gambl", "title": "Partnerkin: Gambling / iGaming", "project": "market", "kind": "channel"},
+ {"handle": "thepartnerkin_bet", "title": "Partnerkin: Betting", "project": "market", "kind": "channel"},
+ {"handle": "arbitrazha", "title": "Арбитраж трафика", "project": "market", "kind": "channel"},
+ {"handle": "cpa3snet", "title": "3SNET", "project": "market", "kind": "channel"},
+ {"handle": "en3SNET", "title": "3SNET (ENG)", "project": "market", "kind": "channel"},
+ {"handle": "liza_igaming", "title": "iGaming и SEO с Лизой", "project": "market", "kind": "channel"},
+ {"handle": "maximaffiliate", "title": "MAXIMAFFILIATE", "project": "market", "kind": "channel"},
+ {"handle": "affiliatediaries", "title": "Affiliate Diaries", "project": "market", "kind": "channel"},
+ {"handle": "googleads_traff", "title": "TRAFF NOT DEAD", "project": "market", "kind": "channel"}
+]

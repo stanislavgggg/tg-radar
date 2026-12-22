@@ -1,0 +1,174 @@
+"""SQLite in WAL mode: one process writes, the UI reads at the same time. Schema changes go to MIGRATIONS."""
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+
+from . import config
+
+MIGRATIONS = ["""
+CREATE TABLE users(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT, role TEXT NOT NULL
+  CHECK(role IN('admin','editor','viewer')), pw TEXT NOT NULL, active INTEGER DEFAULT 1, created INTEGER);
+CREATE TABLE sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER);
+CREATE TABLE tg_accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, who TEXT, session TEXT NOT NULL,
+  active INTEGER DEFAULT 1, last_ok INTEGER, last_error TEXT, paused_until INTEGER DEFAULT 0, created INTEGER);
+CREATE TABLE sources(id INTEGER PRIMARY KEY, handle TEXT UNIQUE COLLATE NOCASE, tg_id INTEGER UNIQUE,
+  account_id INTEGER REFERENCES tg_accounts(id) ON DELETE SET NULL, title TEXT DEFAULT '',
+  project TEXT NOT NULL CHECK(project IN('market','betting')), kind TEXT NOT NULL CHECK(kind IN('channel','group')),
+  active INTEGER DEFAULT 1, members INTEGER, last_ok INTEGER, last_error TEXT, fails INTEGER DEFAULT 0, created INTEGER,
+  CHECK(handle IS NOT NULL OR tg_id IS NOT NULL));
+CREATE TABLE members_history(source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE, day TEXT, members INTEGER,
+  PRIMARY KEY(source_id,day));
+CREATE TABLE messages(id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  parent_id INTEGER REFERENCES messages(id) ON DELETE CASCADE, is_comment INTEGER NOT NULL DEFAULT 0, msg_id INTEGER NOT NULL,
+  ts INTEGER NOT NULL, text TEXT DEFAULT '', media TEXT DEFAULT '', views INTEGER DEFAULT 0, reactions INTEGER DEFAULT 0,
+  replies INTEGER DEFAULT 0, fwd_from TEXT DEFAULT '', mentions TEXT DEFAULT '', first_seen INTEGER,
+  label TEXT, analyzed INTEGER, tries INTEGER DEFAULT 0, UNIQUE(source_id,is_comment,msg_id));
+CREATE INDEX messages_src ON messages(source_id,ts); CREATE INDEX messages_ts ON messages(ts);
+CREATE INDEX messages_todo ON messages(source_id,ts) WHERE analyzed IS NULL; CREATE INDEX messages_parent ON messages(parent_id);
+CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER m_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid,text) VALUES(new.id,new.text); END;
+CREATE TRIGGER m_ad AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts,rowid,text) VALUES('delete',old.id,old.text); END;
+CREATE TRIGGER m_au AFTER UPDATE OF text ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts,rowid,text) VALUES('delete',old.id,old.text);
+  INSERT INTO messages_fts(rowid,text) VALUES(new.id,new.text); END;
+CREATE TABLE insights(id INTEGER PRIMARY KEY, project TEXT NOT NULL, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  ts INTEGER NOT NULL, title TEXT, summary TEXT, details TEXT, category TEXT, evidence TEXT, usefulness INTEGER,
+  fav INTEGER DEFAULT 0, created INTEGER);
+CREATE INDEX insights_ts ON insights(project,ts);
+CREATE TABLE insight_tags(insight_id INTEGER REFERENCES insights(id) ON DELETE CASCADE, kind TEXT, tag TEXT, PRIMARY KEY(insight_id,kind,tag));
+CREATE INDEX insight_tags_tag ON insight_tags(kind,tag);
+CREATE TABLE insight_sources(insight_id INTEGER REFERENCES insights(id) ON DELETE CASCADE,
+  message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE, PRIMARY KEY(insight_id,message_id));
+CREATE INDEX insight_sources_m ON insight_sources(message_id);
+CREATE TABLE ads(id INTEGER PRIMARY KEY, project TEXT NOT NULL, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE, advertiser TEXT, adv_key TEXT, kind TEXT, offer TEXT, ts INTEGER,
+  UNIQUE(message_id,adv_key));
+CREATE INDEX ads_ts ON ads(project,ts);
+CREATE TABLE digests(id INTEGER PRIMARY KEY, project TEXT, kind TEXT, day TEXT, body TEXT, created INTEGER, UNIQUE(project,kind,day));
+CREATE TABLE prompts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, text TEXT NOT NULL, user TEXT, created INTEGER);
+CREATE TABLE routes(id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE, target TEXT NOT NULL,
+  lang TEXT NOT NULL, footer TEXT DEFAULT '', mode TEXT NOT NULL DEFAULT 'approve' CHECK(mode IN('approve','auto')),
+  max_age_h INTEGER DEFAULT 6, daily_cap INTEGER DEFAULT 5, active INTEGER DEFAULT 1, created INTEGER, UNIQUE(source_id,target));
+CREATE TABLE drafts(id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  route_id INTEGER NOT NULL REFERENCES routes(id) ON DELETE CASCADE, status TEXT NOT NULL, kind TEXT, text TEXT DEFAULT '', note TEXT DEFAULT '',
+  event_at INTEGER, created INTEGER, published_at INTEGER, tg_msg_id INTEGER, done_by TEXT, UNIQUE(message_id,route_id));
+CREATE TABLE jobs(id INTEGER PRIMARY KEY, name TEXT, started INTEGER, finished INTEGER, ok INTEGER, detail TEXT);
+CREATE TABLE ai_usage(day TEXT, model TEXT, calls INTEGER, tok_in INTEGER, tok_out INTEGER, PRIMARY KEY(day,model));
+CREATE TABLE audit(id INTEGER PRIMARY KEY, ts INTEGER, user TEXT, action TEXT, detail TEXT);
+CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);
+"""]
+
+
+@contextmanager
+def conn():
+    c = sqlite3.connect(config.DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield c
+        c.commit()
+    except BaseException:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+def init():
+    os.makedirs(os.path.dirname(os.path.abspath(config.DB_PATH)), exist_ok=True)
+    with conn() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        v = c.execute("PRAGMA user_version").fetchone()[0]
+        for n, sql in enumerate(MIGRATIONS[v:], v + 1):
+            c.executescript(f"BEGIN;{sql}PRAGMA user_version={n};COMMIT;")
+        c.execute("UPDATE drafts SET status='failed', note='Interrupted while sending. Check the channel before retrying.' WHERE status='sending'")
+        c.execute("UPDATE jobs SET finished=?, ok=0, detail='Interrupted by a restart' WHERE finished IS NULL", (now(),))
+
+
+def rows(sql, args=()):
+    with conn() as c:
+        return [dict(r) for r in c.execute(sql, args)]
+
+
+def one(sql, args=()):
+    r = rows(sql, args)
+    return r[0] if r else None
+
+
+def val(sql, args=()):
+    r = one(sql, args)
+    return next(iter(r.values())) if r else None
+
+
+def run(sql, args=()):
+    """INSERT returns the new id, or 0 if it was ignored. Everything else returns the number of rows changed."""
+    with conn() as c:
+        cur = c.execute(sql, args)
+        if sql.lstrip()[:6].upper() == "INSERT":
+            return cur.lastrowid if cur.rowcount > 0 else 0
+        return cur.rowcount
+
+
+def now():
+    return int(time.time())
+
+
+def kv_get(k, default=None):
+    v = val("SELECT v FROM kv WHERE k=?", (k,))
+    return default if v is None else json.loads(v)
+
+
+def kv_set(k, v):
+    run("INSERT INTO kv VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v)))
+
+
+def audit(user, action, detail=""):
+    run("INSERT INTO audit(ts,user,action,detail) VALUES(?,?,?,?)", (now(), user, action, str(detail)[:500]))
+
+
+def save_messages(source_id, items, parent_id=None, is_comment=0):
+    """New messages are added, counters on known ones refreshed. An edited text is updated, not analysed twice."""
+    new = 0
+    with conn() as c:
+        for p in items:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO messages(source_id,parent_id,is_comment,msg_id,ts,text,media,views,reactions,replies,fwd_from,"
+                "mentions,first_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (source_id, parent_id, is_comment, p["msg_id"], p["ts"], p["text"], p.get("media", ""), p.get("views", 0),
+                 p.get("reactions", 0), p.get("replies", 0), p.get("fwd_from", ""), ",".join(p.get("mentions", [])), now()))
+            if cur.rowcount:
+                new += 1
+                continue
+            key = (source_id, is_comment, p["msg_id"])
+            c.execute("UPDATE messages SET views=MAX(views,?), reactions=?, replies=MAX(replies,?) WHERE source_id=? AND is_comment=? AND msg_id=?",
+                      (p.get("views", 0), p.get("reactions", 0), p.get("replies", 0), *key))
+            c.execute("UPDATE messages SET text=? WHERE source_id=? AND is_comment=? AND msg_id=? AND text<>?", (p["text"], *key, p["text"]))
+    return new
+
+
+def backup(keep=7):
+    d = os.path.join(os.path.dirname(os.path.abspath(config.DB_PATH)), "backups")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, time.strftime("radar-%Y%m%d.db"))
+    if os.path.exists(path):
+        os.remove(path)
+    c = sqlite3.connect(config.DB_PATH)
+    try:
+        c.execute("VACUUM INTO ?", (path,))
+    finally:
+        c.close()
+    for old in sorted(f for f in os.listdir(d) if f.startswith("radar-"))[:-keep]:
+        os.remove(os.path.join(d, old))
+    return path
+
+
+def cleanup():
+    """Old raw messages go, except those an insight or a draft still refers to."""
+    n = run("DELETE FROM messages WHERE ts<? AND id NOT IN(SELECT message_id FROM insight_sources) AND id NOT IN(SELECT message_id FROM drafts) "
+            "AND id NOT IN(SELECT parent_id FROM messages WHERE parent_id IS NOT NULL AND id IN(SELECT message_id FROM insight_sources))",
+            (now() - config.RETENTION_DAYS * 86400,))
+    run("DELETE FROM jobs WHERE started<?", (now() - 30 * 86400,))
+    run("DELETE FROM sessions WHERE expires<?", (now(),))
+    return n
