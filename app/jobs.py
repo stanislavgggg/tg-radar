@@ -90,11 +90,14 @@ async def collect_cycle(everything=False):
         await job("collect", lambda: do_collect(rest))
 
 
+async def vet_cycle():
+    if vet.waiting():
+        await job("check new channels", do_vet)
+
+
 async def think_cycle():
     if config.ANTHROPIC_API_KEY:
         await job("analyze", do_analyze)
-    if vet.waiting():
-        await job("check new channels", do_vet)
     z = datetime.now(ZoneInfo(config.TZ))
     day = z.strftime("%Y-%m-%d")
     if db.kv_get("nightly") != day and z.hour >= 3:
@@ -112,6 +115,7 @@ async def think_cycle():
 
 async def cycle(everything=False):
     await collect_cycle(everything)
+    await vet_cycle()
     await think_cycle()
 
 
@@ -126,8 +130,8 @@ async def loop(fn, minutes, delay=0):
 
 
 async def scheduler():
-    """Two independent loops: reading hundreds of channels with AI must not delay collection and reposts."""
-    await asyncio.gather(loop(collect_cycle, config.COLLECT_EVERY_MIN), loop(think_cycle, 10, 90))
+    """Independent loops: a long AI analysis must not delay collection, reposts or the queue of new channels."""
+    await asyncio.gather(loop(collect_cycle, config.COLLECT_EVERY_MIN), loop(vet_cycle, 10, 45), loop(think_cycle, 10, 90))
 
 
 def start(coro):

@@ -29,7 +29,7 @@ def baselines():
     return {k: median(v) for k, v in by.items() if len(v) >= MIN_BASE}
 
 
-def top_posts(project, days=7, limit=50, with_ads=False, source_id=None):
+def top_posts(project, days=7, limit=50, with_ads=False, source_id=None, min_score=1.2):
     base, out = baselines(), []
     for r in db.rows("SELECT m.id,m.source_id,m.msg_id,m.ts,m.text,m.media,m.views,m.reactions,m.replies,m.label,s.title source,s.handle,s.tg_id "
                      "FROM messages m JOIN sources s ON s.id=m.source_id WHERE m.is_comment=0 AND s.kind='channel' AND s.active=1 AND s.project=? "
@@ -37,13 +37,15 @@ def top_posts(project, days=7, limit=50, with_ads=False, source_id=None):
         b = base.get(r["source_id"])
         if not b or (r["label"] in ("ads", "spam") and not with_ads):
             continue
+        if r["views"] / b < min_score or len(r["text"].strip()) < 15:
+            continue
         r.update(score=round(r["views"] / b, 2), young=r["ts"] > db.now() - DAY, url=msg_url(r["handle"], r["tg_id"], r["msg_id"]))
         out.append(r)
     return sorted(out, key=lambda r: r["score"], reverse=True)[:limit]
 
 
 def insights(project, days=7, category="", tag="", geo="", min_use=0, fav=False, source_id=None, q="", sort="date", limit=60, offset=0, count=False):
-    w, a = ["i.project=?", "i.ts>?"], [project, db.now() - days * DAY]
+    w, a = ["i.project=?", "i.ts>?", "(i.dup_of IS NULL OR ? IS NOT NULL)"], [project, db.now() - days * DAY, source_id]
     for cond, sql, v in ((category, "i.category=?", category), (min_use, "i.usefulness>=?", min_use), (source_id, "i.source_id=?", source_id)):
         if cond:
             w.append(sql); a.append(v)
@@ -70,14 +72,18 @@ def insights(project, days=7, category="", tag="", geo="", min_use=0, fav=False,
     for m in db.rows("SELECT x.insight_id,m.id,m.msg_id,m.is_comment,m.text,m.views,p.msg_id parent,s.handle,s.tg_id FROM insight_sources x JOIN messages m ON "
                      f"m.id=x.message_id JOIN sources s ON s.id=m.source_id LEFT JOIN messages p ON p.id=m.parent_id WHERE x.insight_id IN({ids}) ORDER BY m.ts"):
         src[m["insight_id"]].append({"id": m["id"], "url": msg_url(m["handle"], m["tg_id"], m["msg_id"], m["is_comment"], m["parent"]), "text": m["text"][:280]})
+    also = defaultdict(list)
+    for r in db.rows(f"SELECT i.id,i.dup_of,i.source_id,s.title source FROM insights i JOIN sources s ON s.id=i.source_id WHERE i.dup_of IN({ids}) GROUP BY i.dup_of,i.source_id"):
+        also[r["dup_of"]].append({"source_id": r["source_id"], "source": r["source"]})
     for i in out:
+        i["also"] = [x for x in also[i["id"]] if x["source_id"] != i["source_id"]]
         i.update(tags=tags[i["id"]]["tag"], geos=tags[i["id"]]["geo"], refs=src[i["id"]][:6])
     return out
 
 
 def today(project, days=1):
     t = db.now() - days * DAY
-    q = "SELECT COUNT(*) FROM insights WHERE project=? AND ts>?"
+    q = "SELECT COUNT(*) FROM insights WHERE dup_of IS NULL AND project=? AND ts>?"
     j = "FROM messages m JOIN sources s ON s.id=m.source_id WHERE s.project=? AND m.ts>?"
     return {"insights": db.val(q, (project, t)), "strong": db.val(q + " AND usefulness>=4", (project, t)),
             "messages": db.val("SELECT COUNT(*) " + j, (project, t)), "chats": db.val("SELECT COUNT(DISTINCT m.source_id) " + j, (project, t)),
@@ -87,15 +93,15 @@ def today(project, days=1):
 
 def trends(project, kind="tag", weeks=8, limit=60):
     now, by = db.now(), defaultdict(lambda: {"w": [0] * weeks, "chats": set()})
-    for r in db.rows("SELECT t.tag,i.ts,i.source_id FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind=? AND i.project=? AND i.ts>? AND i.ts<=?",
+    for r in db.rows("SELECT t.tag,i.ts,i.source_id,i.dup_of FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind=? AND i.project=? AND i.ts>? AND i.ts<=?",
                      (kind, project, now - weeks * 7 * DAY, now)):
         k = (now - r["ts"]) // (7 * DAY)
         if k < weeks:
-            by[r["tag"]]["w"][weeks - 1 - k] += 1
+            by[r["tag"]]["w"][weeks - 1 - k] += r["dup_of"] is None
             if k == 0:
                 by[r["tag"]]["chats"].add(r["source_id"])
     out = [{"tag": t, "week": v["w"][-1], "prev": v["w"][-2], "delta": v["w"][-1] - v["w"][-2], "chats": len(v["chats"]), "weeks": v["w"]}
-           for t, v in by.items() if v["w"][-1] or v["w"][-2]]
+           for t, v in by.items() if len(v["chats"]) >= 2 or max(v["w"][-2:]) >= 2]
     return sorted(out, key=lambda x: (x["chats"], x["week"]), reverse=True)[:limit]
 
 
@@ -162,16 +168,16 @@ def source_detail(sid, days=30):
             hours[d.hour] += 1
     s["hours"] = hours
     s["members_line"] = db.rows("SELECT day,members FROM members_history WHERE source_id=? ORDER BY day DESC LIMIT 60", (sid,))[::-1]
-    s["top"] = top_posts(s["project"], days, 8, True, sid)
+    s["top"] = top_posts(s["project"], days, 8, True, sid, 0)
     s["best"] = insights(s["project"], days, source_id=sid, sort="use", limit=8)
     s["topics"] = db.rows("SELECT t.tag,COUNT(*) n FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind='tag' AND i.source_id=? AND i.ts>? "
                           "GROUP BY t.tag ORDER BY n DESC LIMIT 15", (sid, now - days * DAY))
     return s
 
 
-def discover(project, days=45, limit=40):
+def discover(project, days=45, limit=40, known=()):
     """Channels ours forward or mention, which we don't read yet."""
-    have = {r["handle"].lower() for r in db.rows("SELECT handle FROM sources WHERE handle IS NOT NULL")} | set(db.kv_get("ignored", []))
+    have = {r["handle"].lower() for r in db.rows("SELECT handle FROM sources WHERE handle IS NOT NULL")} | set(db.kv_get("ignored", [])) | {h.lower() for h in known}
     seen = defaultdict(lambda: {"by": set(), "forwards": 0, "mentions": 0})
     for r in db.rows("SELECT m.fwd_from,m.mentions,s.title FROM messages m JOIN sources s ON s.id=m.source_id WHERE s.project=? AND m.is_comment=0 AND m.ts>? "
                      "AND (m.fwd_from<>'' OR m.mentions<>'')", (project, db.now() - days * DAY)):
@@ -183,14 +189,22 @@ def discover(project, days=45, limit=40):
 
 
 def search(project, q, days=60, source_id=None, limit=60, also=()):
-    # Every word is quoted, so nothing the person types is read as query syntax.
-    groups = [" ".join(f'"{w}"*' for w in re.findall(r"\w+", x.lower())[:8]) for x in (q, *also)]
-    fts = " OR ".join(f"({g})" for g in groups if g)
+    # Every word is quoted, so nothing the person types is read as query syntax. NEAR keeps the words of one query together.
+    groups = [re.findall(r"\w+", x.lower())[:6] for x in (q, *also)]
+    fts = " OR ".join(f'"{g[0]}"*' if len(g) == 1 else "NEAR(" + " ".join(f'"{w}"*' for w in g) + ", 12)" for g in groups if g)
     if not fts:
         return []
-    out = db.rows("SELECT m.id,m.msg_id,m.is_comment,m.ts,m.text,m.views,p.msg_id parent,s.title source,s.handle,s.tg_id FROM messages_fts f JOIN messages m ON m.id=f.rowid "
-                  "JOIN sources s ON s.id=m.source_id LEFT JOIN messages p ON p.id=m.parent_id WHERE messages_fts MATCH ? AND s.project=? AND m.ts>? "
-                  "AND (? IS NULL OR s.id=?) ORDER BY m.ts DESC LIMIT ?", (fts, project, db.now() - days * DAY, source_id, source_id, limit))
-    for r in out:
-        r["url"] = msg_url(r["handle"], r["tg_id"], r["msg_id"], r["is_comment"], r["parent"])
-    return out
+    out, seen = [], {}
+    for r in db.rows("SELECT m.id,m.msg_id,m.is_comment,m.ts,m.text,m.views,p.msg_id parent,s.title source,s.handle,s.tg_id,snippet(messages_fts,0,char(2),char(3),'…',45) hit "
+                     "FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid JOIN sources s ON s.id=m.source_id LEFT JOIN messages p ON p.id=m.parent_id "
+                     "WHERE messages_fts MATCH ? AND s.project=? AND m.ts>? AND (? IS NULL OR s.id=?) ORDER BY m.ts DESC LIMIT ?",
+                     (fts, project, db.now() - days * DAY, source_id, source_id, limit * 2)):
+        key = " ".join(r["text"].split())[:200].lower()
+        if key in seen:                       # one post copied to several channels
+            if r["source"] not in seen[key]["copies"] and r["source"] != seen[key]["source"]:
+                seen[key]["copies"].append(r["source"])
+            continue
+        r.update(url=msg_url(r["handle"], r["tg_id"], r["msg_id"], r["is_comment"], r["parent"]), copies=[])
+        seen[key] = r
+        out.append(r)
+    return out[:limit]

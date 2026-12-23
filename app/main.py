@@ -29,6 +29,7 @@ async def lifespan(app):
         raise SystemExit("Set SECRET_KEY: 32+ random characters, for example from `openssl rand -hex 32`")
     db.init()
     security.bootstrap()
+    analyze.tidy_old()
     if not db.kv_get("seeded"):
         for x in json.loads((HERE / "seed_sources.json").read_text()):
             db.run("INSERT OR IGNORE INTO sources(handle,title,project,kind,created) VALUES(?,?,?,?,?)",
@@ -241,7 +242,8 @@ def source(sid: int, days: int = 30):
 
 @app.get("/api/discover", dependencies=V)
 def discover(project: Project):
-    return stats.discover(project)
+    known = [r["handle"] for r in db.rows("SELECT handle FROM candidates")]
+    return [o for o in stats.discover(project, limit=200, known=known) if o["forwards"]][:30]     # a bare @mention is usually a person
 
 
 @app.get("/api/search", dependencies=V)
@@ -534,7 +536,7 @@ def reject(did: int, u=Depends(editor)):
 
 @app.get("/api/prompts", dependencies=V)
 def prompts():
-    return {"lang": analyze.language(), "items": [
+    return {"lang": analyze.language(), "markets": analyze.markets(), "items": [
         {"name": n, "text": analyze.prompt(n), "default": d,
          "history": db.rows("SELECT id,user,created,text FROM prompts WHERE name=? ORDER BY id DESC LIMIT 20", (n,))} for n, d in analyze.PROMPTS.items()]}
 
@@ -559,6 +561,20 @@ class LangIn(BaseModel):
 def save_lang(b: LangIn):
     db.kv_set("content_lang", b.lang)
     return {"ok": True}
+
+
+class MarketsIn(BaseModel):
+    markets: str = Field(max_length=200)
+
+
+@app.put("/api/markets")
+def save_markets(b: MarketsIn, u=Depends(editor)):
+    m = analyze.clean_geos(re.findall(r"[A-Za-z]+", b.markets), 20)
+    if not m:
+        raise HTTPException(422, "Enter two-letter country codes, for example: LT, LV, ES")
+    db.kv_set("markets", m)
+    db.audit(u["login"], "change markets", ", ".join(m))
+    return {"markets": m}
 
 
 @app.get("/api/users", dependencies=A)

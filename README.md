@@ -60,6 +60,14 @@ straight in the team language (Settings → Prompts, English by default), at no 
 in bulk: a reader presses Translate, the text is translated once and then shown to everybody from the database. Search can
 also look for Russian equivalents of the query. The interface is in English and Russian, each person chooses.
 
+## Quality rules
+
+- **Channel footers.** Lines repeated under a channel's posts are cut before analysis. A sponsor in the footer is counted once.
+- **One story, several channels.** Similar headlines within 5 days become one insight with "also in". It is a word comparison, so a
+  heavily reworded copy can still appear separately.
+- **Our markets** (Settings → Prompts): news about any other single country scores 2 at most. Default: LV, LT, HR, ES, RS.
+- **Posts** shows only posts with at least 1.2 times the channel's usual views. **Trends** hides topics one chat raised once.
+
 ## Reposts
 
 A route takes only posts published after it was created or resumed. The AI writes the draft, then code checks it:

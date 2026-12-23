@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import config, db, stats
+from . import clean, config, db, stats
 
 log = logging.getLogger("analyze")
 _lock = asyncio.Lock()
@@ -20,7 +20,16 @@ CATEGORIES = {
                 "risk_scam", "other"],
 }
 AD_KINDS = ["casino_betting", "affiliate_program", "traffic_service", "tool_software", "tipster_vip", "course", "event", "job", "other"]
-EVIDENCE = ["data", "case", "experience", "opinion", "rumour"]
+EVIDENCE = ["official", "news", "data", "case", "experience", "opinion", "rumour"]
+# A shared vocabulary: without it every batch invents its own words for the same topic and trends fall apart.
+CORE_TAGS = {
+    "market": ("meta-ads google-ads tiktok-ads telegram-ads push-native in-app-traffic organic-traffic influencers streamers seo email-sms mini-apps telegram-channels "
+               "bots quiz-funnels pwa-apps landing-pages creatives ugc-creatives ai-tools tracking account-bans agency-accounts virtual-cards payments payout-delays "
+               "partner-disputes revshare cpa-deals offer-terms traffic-quality fraud licensing ad-restrictions affiliate-compliance illegal-market site-blocking taxes "
+               "bonuses retention vip-players prediction-markets esports sports-events market-size affiliate-programs conferences hiring").split(),
+    "betting": ("free-picks vip-group results-proof polls giveaways bonuses odds-boost live-betting accumulators match-previews stats-graphics video-posts stickers-memes "
+                "community-chat posting-time bookmaker-promo cross-promo bots mini-apps tipster-brand bankroll-advice scam-warning champions-league la-liga premier-league "
+                "nba tennis esports ufc world-cup").split()}
 
 PROMPTS = {
     "market_analysis": (
@@ -74,6 +83,10 @@ def prompt(name):
 
 def language():
     return db.kv_get("content_lang", "English")
+
+
+def markets():
+    return db.kv_get("markets", ["LV", "LT", "HR", "ES", "RS"])
 
 
 def today():
@@ -152,8 +165,8 @@ def clean_tags(v):
     return out[:5]
 
 
-def clean_geos(v):
-    return list(dict.fromkeys(x.upper() for x in v if isinstance(x, str) and len(x) == 2 and x.isascii() and x.isalpha()))[:6]
+def clean_geos(v, limit=6):
+    return list(dict.fromkeys(x.upper() for x in v if isinstance(x, str) and len(x) == 2 and x.isascii() and x.isalpha()))[:limit]
 
 
 def score5(v):
@@ -212,10 +225,13 @@ async def analyze_chunk(src, since, max_msgs=120, max_chars=45000):
     ids = {m["id"] for m in msgs}
     parents = {m["parent_id"] for m in msgs if m["parent_id"]} - ids
     ctx = [{"ref": f"m{p['id']}", "text": p["text"][:600]} for pid in parents for p in db.rows("SELECT id,text FROM messages WHERE id=?", (pid,))]
-    known = [t["tag"] for t in db.rows("SELECT tag,COUNT(*) n FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind='tag' "
-                                       "AND i.project=? GROUP BY tag ORDER BY n DESC LIMIT 80", (src["project"],))]
+    foot = clean.footer([r["text"] for r in db.rows("SELECT text FROM messages WHERE source_id=? AND is_comment=0 ORDER BY ts DESC LIMIT 60", (src["id"],))])
+    for m in msgs:
+        m["text"] = clean.strip_footer(m["text"], foot) or m["text"]
+    known = CORE_TAGS[src["project"]] + [t["tag"] for t in db.rows("SELECT tag,COUNT(*) n FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind='tag' "
+                                       "AND i.project=? GROUP BY tag HAVING n>=3 ORDER BY n DESC LIMIT 40", (src["project"],)) if t["tag"] not in CORE_TAGS[src["project"]]]
     base = stats.baselines().get(src["id"])
-    data = {"chat": src["title"], "type": src["kind"], "usual_views": base, "known_tags": known, "context_already_processed": ctx,
+    data = {"chat": src["title"], "type": src["kind"], "usual_views": base, "known_tags": known, "context_already_processed": ctx, "repeated_under_every_post": sorted(foot)[:12],
             "messages": [{k: v for k, v in {"ref": f"m{m['id']}", "comment_on": m["parent_id"] and f"m{m['parent_id']}",
                                            "time": datetime.fromtimestamp(m["ts"], timezone.utc).strftime("%m-%d %H:%M"), "views": m["views"],
                                            "reactions": m["reactions"], "text": m["text"]}.items() if v} for m in msgs]}
@@ -224,7 +240,16 @@ async def analyze_chunk(src, since, max_msgs=120, max_chars=45000):
               f"- Write title, summary, details and offer in {language()}. Keep brand and tool names as they are.\n"
               "- Refer to people only by role (channel author, participant), never by name.\n"
               "- If a claim is not verified, say so in details.\n"
-              "- refs are message refs exactly as given. Reuse known_tags where they fit; tags are always English, lowercase, joined by hyphens.\n"
+              "- refs are message refs exactly as given.\n"
+              "- tags: take them from known_tags; invent one only when nothing there fits. English, lowercase, joined by hyphens. Never a country (use geos), "
+              "never a vague word like market-news or legislation.\n"
+              f"- Our markets: {', '.join(markets())}. News that only concerns another single country is at most 2, unless it shows something that is likely to reach "
+              "our markets or changes a platform everyone uses.\n"
+              "- evidence: official = law, regulator or platform announcement; news = reported by media; data = measured numbers shown in the message; case = a described "
+              "campaign; experience = first-hand claim without numbers.\n"
+              "- One insight per separate finding. A digest post with many short items: take only the few that matter to us.\n"
+              "- An ad is a message whose purpose is promotion. A useful post with a sponsor line is not an ad. A sponsor from repeated_under_every_post is recorded once, with "
+              "refs [\"footer\"]; the channel's own signature and navigation are not recorded.\n"
               'Return {"insights":[{"title":"up to 12 words","summary":"1-2 sentences with the takeaway","details":"2-6 sentences: specifics, numbers, '
               'conditions, counter-opinions","category":one of ' + json.dumps(CATEGORIES[src["project"]]) + ',"tags":[2-5],"geos":[ISO two-letter codes],'
               '"evidence":one of ' + json.dumps(EVIDENCE) + ',"usefulness":1-5,"refs":[...]}],'
@@ -260,13 +285,18 @@ def save_analysis(src, msgs, ans):
         label[r] = "signal"
     with db.conn() as c:
         for a in lst(ans, "ads"):
-            rr, adv = refs(lst(a, "refs"), msgs), txt(isinstance(a, dict) and a.get("advertiser"), 80)
+            rr = refs(lst(a, "refs"), msgs)
+            sponsor = not rr and "footer" in lst(a, "refs")
+            if sponsor:
+                rr = [max(msgs)]
+            adv = txt(isinstance(a, dict) and a.get("advertiser"), 80)
             if not rr or not adv:
                 continue
             key = "".join(ch for ch in adv.lower() if ch.isalnum()) or adv.lower()
             kind = a.get("kind") if a.get("kind") in AD_KINDS else "other"
             for r in rr:
-                label[r] = "ads"
+                if not sponsor:
+                    label[r] = "ads"
                 c.execute("INSERT OR IGNORE INTO ads(project,source_id,message_id,advertiser,adv_key,kind,offer,ts) VALUES(?,?,?,?,?,?,?,?)",
                           (src["project"], src["id"], r, adv, key, kind, txt(a.get("offer"), 400), msgs[r]["ts"]))
         for i in lst(ans, "insights"):
@@ -278,14 +308,38 @@ def save_analysis(src, msgs, ans):
             iid = c.execute("INSERT INTO insights(project,source_id,ts,title,summary,details,category,evidence,usefulness,created) VALUES(?,?,?,?,?,?,?,?,?,?)",
                             (src["project"], src["id"], max(msgs[r]["ts"] for r in rr), txt(i["title"], 200), txt(i["summary"], 600),
                              txt(i.get("details"), 2500), cat, ev, score5(i.get("usefulness")), now)).lastrowid
-            c.executemany("INSERT OR IGNORE INTO insight_tags VALUES(?,?,?)", [(iid, "tag", t) for t in clean_tags(lst(i, "tags"))]
+            c.executemany("INSERT OR IGNORE INTO insight_tags VALUES(?,?,?)", [(iid, "tag", t) for t in clean_tags(lst(i, "tags")) if t not in clean.COUNTRY]
                           + [(iid, "geo", g) for g in clean_geos(lst(i, "geos"))])
             c.executemany("INSERT OR IGNORE INTO insight_sources VALUES(?,?)", [(iid, r) for r in rr])
             for r in rr:
-                label.setdefault(r, "signal")
+                label[r] = "signal"        # a post that taught us something stays visible even if it also sells
             n += 1
+            link_story(c, iid, src["project"], i["title"], clean_geos(lst(i, "geos")))
         c.executemany("UPDATE messages SET label=?, analyzed=? WHERE id=?", [(label.get(i, "chatter"), now, i) for i in msgs])
     return n
+
+
+def link_story(c, iid, project, title, geos):
+    """The same news from several channels becomes one insight with several sources. The first one stays the main one."""
+    ts = c.execute("SELECT ts FROM insights WHERE id=?", (iid,)).fetchone()[0]
+    for r in c.execute("SELECT i.id,i.title,(SELECT group_concat(tag) FROM insight_tags t WHERE t.insight_id=i.id AND t.kind='geo') g FROM insights i "
+                       "WHERE i.project=? AND i.dup_of IS NULL AND i.id<? AND abs(i.ts-?)<5*86400 ORDER BY i.id", (project, iid, ts)).fetchall():
+        if clean.same_story(title, r["title"], geos, (r["g"] or "").split(",") if r["g"] else ()):
+            c.execute("UPDATE insights SET dup_of=? WHERE id=?", (r["id"], iid))
+            c.execute("UPDATE insights SET usefulness=MAX(usefulness,(SELECT usefulness FROM insights WHERE id=?)) WHERE id=?", (iid, r["id"]))
+            return
+
+
+def tidy_old():
+    """Runs once after an update: applies today's rules to what was analysed earlier, without paying the AI again."""
+    if db.kv_get("tidy") == 1:
+        return
+    with db.conn() as c:
+        c.executemany("DELETE FROM insight_tags WHERE kind='tag' AND tag=?", [(t,) for t in clean.COUNTRY])
+        for r in c.execute("SELECT i.id,i.project,i.title,(SELECT group_concat(tag) FROM insight_tags t WHERE t.insight_id=i.id AND t.kind='geo') g FROM insights i "
+                           "WHERE dup_of IS NULL ORDER BY id").fetchall():
+            link_story(c, r["id"], r["project"], r["title"], (r["g"] or "").split(",") if r["g"] else ())
+    db.kv_set("tidy", 1)
 
 
 # ---------------------------------------------------------------- digest and weekly report
@@ -305,7 +359,8 @@ async def build_digest(project, kind="daily", days=None):
         return None                                    # nothing to say, nothing to pay for
     act = stats.today(project, days)
     data = {"period_days": days, "activity": act,
-            "insights": [{"id": i["id"], "chat": i["source"], "title": i["title"], "summary": i["summary"], "details": i["details"][:700],
+            "our_markets": markets(),
+            "insights": [{"id": i["id"], "chat": i["source"], "also_in": [x["source"] for x in i["also"]], "title": i["title"], "summary": i["summary"], "details": i["details"][:700],
                           "category": i["category"], "tags": i["tags"], "geos": i["geos"], "evidence": i["evidence"],
                           "usefulness": i["usefulness"]} for i in ins]}
     if kind == "weekly":
@@ -314,7 +369,7 @@ async def build_digest(project, kind="daily", days=None):
         data["posts_far_above_usual_views"] = [{"chat": p["source"], "times_usual": p["score"], "text": p["text"][:300]}
                                               for p in stats.top_posts(project, 7, 12)]
     system = (prompt("digest" if kind == "daily" else "weekly") + "\n\nFixed rules:\n"
-              f"- Write in {language()}.\n- Use only the data given; every point cites the insight ids it rests on.\n"
+              f"- Write in {language()}.\n- Use only the data given; every point cites the insight ids it rests on.\n- Put what concerns our_markets first.\n"
               "- Do not suggest anything that relies on deceiving users, reaching minors, or dodging platform bans or gambling law.\n"
               f"Return {SHAPE[kind]}")
     ans = await ask(config.MODEL_SMART, system, data, 16000)

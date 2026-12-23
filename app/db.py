@@ -67,6 +67,10 @@ ALTER TABLE sources ADD COLUMN last_try INTEGER;
 """, """
 CREATE TABLE translations(message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE, lang TEXT, text TEXT, PRIMARY KEY(message_id,lang));
 CREATE TRIGGER m_tr AFTER UPDATE OF text ON messages BEGIN DELETE FROM translations WHERE message_id=new.id; END;
+""", """
+ALTER TABLE insights ADD COLUMN dup_of INTEGER REFERENCES insights(id) ON DELETE SET NULL;
+CREATE INDEX insights_dup ON insights(dup_of);
+UPDATE messages SET label='signal' WHERE label='ads' AND id IN(SELECT message_id FROM insight_sources);
 """]
 
 
@@ -92,6 +96,7 @@ def init():
         v = c.execute("PRAGMA user_version").fetchone()[0]
         for n, sql in enumerate(MIGRATIONS[v:], v + 1):
             c.executescript(f"BEGIN;{sql}PRAGMA user_version={n};COMMIT;")
+        c.commit()
         c.execute("UPDATE drafts SET status='failed', note='Interrupted while sending. Check the channel before retrying.' WHERE status='sending'")
         c.execute("UPDATE jobs SET finished=?, ok=0, detail='Interrupted by a restart' WHERE finished IS NULL", (now(),))
 

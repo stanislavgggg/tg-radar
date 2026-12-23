@@ -5,7 +5,7 @@ import json
 
 import httpx
 
-from . import analyze, collect, config, db, stats
+from . import analyze, clean, collect, config, db, stats
 from .parser import NoPreview, clean_handle
 
 MIN_MEMBERS, MAX_SILENCE_DAYS, MIN_TEXT_POSTS = 200, 21, 3
@@ -68,6 +68,9 @@ async def look(web, c):
         if c["tries"] >= 4:
             settle(h, "rejected", f"The page could not be opened ({type(e).__name__})")
         return False
+    foot = clean.footer([x["text"] for x in p["items"]])       # a sponsor line under every post must not make a good channel look like an ad
+    for x in p["items"]:
+        x["text"] = clean.strip_footer(x["text"], foot)
     posts = [x for x in p["items"] if len(x["text"]) >= 40]
     last = max((x["ts"] for x in p["items"]), default=0)
     first = min((x["ts"] for x in p["items"]), default=0)
@@ -86,7 +89,8 @@ async def rate(project, batch):
     """5 and 4 are added, 3 goes to a person, the rest is rejected."""
     data = {"space": project, "channels": [{"handle": c["handle"], "title": c["title"], "subscribers": c["members"], "posts": json.loads(c["sample"] or "[]")} for c in batch]}
     ans = await analyze.ask(config.MODEL_FAST, analyze.prompt("selection") + '\n\nReturn {"channels":[{"handle":"as given","fit":1-5,"reason":"one short sentence in '
-                            + analyze.language() + '"}]}. 5 = read daily, 4 = clearly useful, 3 = unsure, 1-2 = not useful. Rate every channel.', data, 6000)
+                            + analyze.language() + '"}]}. 5 = read daily, 4 = clearly useful, 3 = unsure, 1-2 = not useful. Rate every channel. '
+                            f'All of them are for the {project} space: use only that space\'s criteria. Sponsor mentions beside useful posts are normal here.', data, 6000)
     got = {str(x.get("handle", "")).lower().lstrip("@"): x for x in analyze.lst(ans, "channels") if isinstance(x, dict)}
     out = {"added": 0, "review": 0, "rejected": 0}
     for c in batch:
