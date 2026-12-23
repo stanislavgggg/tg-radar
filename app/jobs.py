@@ -90,6 +90,10 @@ async def collect_cycle(everything=False):
         await job("collect", lambda: do_collect(rest))
 
 
+async def do_translate():
+    return f"{await analyze.translate_posts()} posts translated"
+
+
 async def vet_cycle():
     if vet.waiting():
         await job("check new channels", do_vet)
@@ -98,6 +102,7 @@ async def vet_cycle():
 async def think_cycle():
     if config.ANTHROPIC_API_KEY:
         await job("analyze", do_analyze)
+        await job("translate", do_translate)
     z = datetime.now(ZoneInfo(config.TZ))
     day = z.strftime("%Y-%m-%d")
     if db.kv_get("nightly") != day and z.hour >= 3:

@@ -37,3 +37,18 @@ def test_reader_can_search_and_translate(monkeypatch):
         assert len(calls) == 1 and c.post("/api/translate", headers=H, json={"ids": [1]}).status_code == 200
         async def down(*a, **k): raise analyze.AIUnavailable("limit")
         monkeypatch.setattr(analyze, "ask", down); r = c.get("/api/search?project=market&q=payout&ru=true").json(); assert len(r["items"]) == 1 and r["note"] == "limit"
+
+
+def test_posts_page_is_translated_in_advance_and_only_once(monkeypatch):
+    calls = []
+    async def ask(m, sy, d, *a, **k):
+        await asyncio.sleep(.01); calls.append([x["id"] for x in d]); return {"items": [{"id": x["id"], "text": "Cheap deposits"} for x in d]}
+    monkeypatch.setattr(analyze, "ask", ask)
+    s = src(); db.save_messages(s, [msg(i, views=100, age_h=40 + i) for i in range(1, 20)] + [msg(50, "Дешёвые депы на Латвии", 900, 40), msg(51, "English post that did well", 900, 40)])
+    async def two(): return await asyncio.gather(analyze.translate_posts(), analyze.translate_posts())
+    run(two()); assert run(analyze.translate_posts()) == 0
+    assert len(calls) == 1 and len(calls[0]) == 1                          # one Russian post, one payment
+    with TestClient(main.app) as c:
+        sign(c); got = {p["text"]: p["tr"] for p in c.get("/api/posts?project=market").json()}
+    assert got == {"Дешёвые депы на Латвии": "Cheap deposits", "English post that did well": None}
+    db.kv_set("content_lang", "Russian"); assert run(analyze.translate_posts()) == 0

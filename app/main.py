@@ -222,7 +222,11 @@ def trends(project: Project):
 
 @app.get("/api/posts", dependencies=V)
 def posts(project: Project, days: int = 7, ads: bool = False):
-    return stats.top_posts(project, clamp(days), 50, ads)
+    out = stats.top_posts(project, clamp(days), 50, ads)
+    ready = analyze.translated([r["id"] for r in out]) if out else {}
+    for r in out:
+        r["tr"] = ready.get(r["id"])
+    return out
 
 
 @app.get("/api/ads", dependencies=V)

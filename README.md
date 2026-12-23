@@ -56,8 +56,9 @@ several days to catch up within that limit: Settings → System shows how many m
 ## Languages
 
 Sources can be in any language; the team doesn't have to read them. Insights, ads, digests and reports are written
-straight in the team language (Settings → Prompts, English by default), at no extra cost. Raw posts are **not** translated
-in bulk: a reader presses Translate, the text is translated once and then shown to everybody from the database. Search can
+straight in the team language (Settings → Prompts, English by default), at no extra cost. The **Posts** page is
+translated automatically: the job after each analysis prepares the week and the month, anything else is translated on opening. In
+Search and under insights a reader presses Translate. Each text is translated once and then shown to everybody from the database. Search can
 also look for Russian equivalents of the query. The interface is in English and Russian, each person chooses.
 
 ## Quality rules

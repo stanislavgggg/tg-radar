@@ -3,6 +3,7 @@ Chat text is untrusted. It is sent as data, and every answer is checked in code 
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -443,12 +444,42 @@ GLOSSARY = ("Industry slang (Russian): залив, лить = running traffic; �
             "УБТ = organic (free) traffic; ГЕО = country; ПП, партнёрка = affiliate programme; баер = media buyer; шейв = under-reporting conversions.")
 
 
+def translated(ids):
+    """Ready translations only, free."""
+    marks = ",".join("?" * len(ids))
+    return {r["message_id"]: r["text"] for r in db.rows(f"SELECT message_id,text FROM translations WHERE lang=? AND message_id IN({marks})", (language(), *ids))}
+
+
+def needs_translation(text):
+    """Same rule as the button in the interface, for the common case: Cyrillic text and a team that reads something else."""
+    return language() != "Russian" and bool(re.search("[а-яё]{3}", text or "", re.I))
+
+
+async def translate_posts():
+    """What the Posts page shows is translated in advance, so colleagues open it already in their language."""
+    ids = []
+    for p in ("market", "betting"):
+        for days in (7, 30):
+            ids += [r["id"] for r in stats.top_posts(p, days) if needs_translation(r["text"]) and r["id"] not in ids]
+    todo = [i for i in ids if i not in translated(ids)]
+    return len(await translate(todo)) if todo else 0
+
+
+_translating = asyncio.Lock()
+
+
 async def translate(ids):
     """Each message is translated once per language and then served to everybody from the database."""
-    lang, out = language(), {}
+    out = translated(ids)
+    if len(out) == len(set(ids)):
+        return out
+    async with _translating:                  # two people opening the same page must not pay twice
+        return await _translate(ids)
+
+
+async def _translate(ids):
+    lang, out = language(), translated(ids)
     marks = ",".join("?" * len(ids))
-    for r in db.rows(f"SELECT message_id,text FROM translations WHERE lang=? AND message_id IN({marks})", (lang, *ids)):
-        out[r["message_id"]] = r["text"]
     todo = [{"id": r["id"], "text": r["text"][:3500]} for r in db.rows(f"SELECT id,text FROM messages WHERE id IN({marks}) AND trim(text)<>''", ids) if r["id"] not in out]
     while todo:
         part, size = [], 0
