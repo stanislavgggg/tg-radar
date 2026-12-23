@@ -66,6 +66,9 @@ also look for Russian equivalents of the query. The interface is in English and 
 - **One story, several channels.** Similar headlines within 5 days become one insight with "also in". It is a word comparison, so a
   heavily reworded copy can still appear separately.
 - **Our markets** (Settings → Prompts): news about any other single country scores 2 at most. Default: LV, LT, HR, ES, RS.
+- **Hidden markets** (same place, default RU): posts, insights, trends and digests skip news about these countries' home markets. Anything that also
+  names another country or a platform stays. Search and the advertisers list still show everything. For Russia a word rule works on old and new
+  posts at once; for other countries it relies on what the AI tagged.
 - **Posts** shows only posts with at least 1.2 times the channel's usual views. **Trends** hides topics one chat raised once.
 
 ## Reposts

@@ -110,3 +110,32 @@ def test_selection_uses_one_space_and_ignores_footers(monkeypatch):
     monkeypatch.setattr(collect, "fetch_web", fetch)
     claude(monkeypatch, {"channels": [{"handle": "goodone", "fit": 4, "reason": "Useful"}]}, seen)
     assert run(vet.run())["added"] == 1 and "LuckyCards" not in seen[0]["messages"][0]["content"] and "for the market space" in seen[0]["system"]
+
+
+HIDE = ["🥇 Госдума отклонила оба законопроекта против скрытого продвижения нелегальных казино — штрафов до 7 млн не будет\n\nПомните, как в прошлом году мы рассказывали",
+        "В Госдуме выступили за отмену запрета рекламы онлайн-гемблинга в России\n\nДепутаты комитета по экономической политике в российском парламенте решили",
+        "В России хотят запретить иностранные QR-коды из-за оплаты нелегальных БК\n\nДепутат российского парламента Андрей Луговой предложил запретить механизм",
+        "Букмекер попробовал вернуть с игрока выигрыши, но суд отказал ему\n\nЛюбопытный кейс завирусился в гемблинг-среде: один из российских буков подал в суд иск",
+        "Russia's State Duma rejects the gambling advertising bill\n\nThe committee voted against it"]
+KEEP = ["Лили гемблинг на Латвию через Telegram Ads\n\nКоманда из России рассказала о связке", "Как снизить цену депа в два раза\n\nТестировали квиз перед каналом",
+        "Facebook меняет правила для гемблинга (Meta признана экстремистской организацией и запрещена в РФ)\n\nНовая форма проверки", "Бразилия подала в суд на Meta\n\nВ России такого пока нет",
+        "Новый антидетект вышел\n\nРаботает быстро\n*компания признана экстремистской в России"]
+
+
+def test_russian_home_news_is_hidden_everywhere_but_search(c, monkeypatch):
+    assert [clean.russia_only(t) for t in HIDE] == [True] * 5 and [clean.russia_only(t) for t in KEEP] == [False] * 5
+    s, b = src(), src("bets", "betting"); base = [msg(i, views=100, age_h=40 + i) for i in range(1, 20)]
+    for x in (s, b): db.save_messages(x, base + [msg(50, HIDE[1], 900, 40), msg(51, KEEP[0], 300, 40)])
+    assert [p["text"] for p in stats.top_posts("market")] == [KEEP[0]] and len(stats.top_posts("betting")) == 2
+    ins(s, "Home news", "RU", tag="x1"); ins(s, "More home news", "RU", tag="x1"); both = ins(s, "Two countries", "RU"); db.run("INSERT INTO insight_tags VALUES(?,'geo','LV')", (both,)); ins(s, "No country")
+    assert {i["title"] for i in stats.insights("market")} == {"Two countries", "No country"} and stats.today("market")["insights"] == 2
+    assert stats.trends("market") == [] and len(stats.insights("market", geo="RU")) == 3 and stats.search("market", "Госдуме")
+    sign(c); assert c.put("/api/markets", json={"markets": "LV", "skip": ""}, headers=H).json()["skip"] == []
+    assert len(stats.insights("market")) == 4 and len(stats.top_posts("market")) == 2
+
+
+def test_ai_marks_skipped_market(monkeypatch):
+    s = src(); db.save_messages(s, [msg(i, views=100, age_h=40 + i) for i in range(1, 20)] + [msg(50, "Local bookmaker changes its board of directors", 900, 40)]); seen = []
+    db.kv_set("skip_markets", ["KZ"]); m = db.val("SELECT id FROM messages WHERE msg_id=50")
+    claude(monkeypatch, {"insights": [], "skip_refs": [f"m{m}"]}, seen); run(analyze.analyze_new())
+    assert "Skip: KZ" in seen[0]["system"] and stats.top_posts("market") == []

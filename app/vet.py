@@ -90,7 +90,8 @@ async def rate(project, batch):
     data = {"space": project, "channels": [{"handle": c["handle"], "title": c["title"], "subscribers": c["members"], "posts": json.loads(c["sample"] or "[]")} for c in batch]}
     ans = await analyze.ask(config.MODEL_FAST, analyze.prompt("selection") + '\n\nReturn {"channels":[{"handle":"as given","fit":1-5,"reason":"one short sentence in '
                             + analyze.language() + '"}]}. 5 = read daily, 4 = clearly useful, 3 = unsure, 1-2 = not useful. Rate every channel. '
-                            f'All of them are for the {project} space: use only that space\'s criteria. Sponsor mentions beside useful posts are normal here.', data, 6000)
+                            f'All of them are for the {project} space: use only that space\'s criteria. Sponsor mentions beside useful posts are normal here. '
+                            f'A channel mostly about the home market of {", ".join(stats.skipped(project)) or "no country"} is at most 2; a language alone says nothing about the market.', data, 6000)
     got = {str(x.get("handle", "")).lower().lstrip("@"): x for x in analyze.lst(ans, "channels") if isinstance(x, dict)}
     out = {"added": 0, "review": 0, "rejected": 0}
     for c in batch:

@@ -6,6 +6,7 @@ from statistics import median
 from zoneinfo import ZoneInfo
 
 from . import config, db
+from .clean import russia_only
 
 DAY = 86400
 MIN_BASE = 5      # fewer mature posts than this: no baseline, so no score
@@ -29,13 +30,30 @@ def baselines():
     return {k: median(v) for k, v in by.items() if len(v) >= MIN_BASE}
 
 
+def skipped(project="market"):
+    """Countries whose home-market news the team doesn't want to see. Search still finds everything."""
+    return db.kv_get("skip_markets", ["RU"]) if project == "market" else []
+
+
+def not_skipped(project):
+    """SQL condition for insights `i`: hides those whose every country is on the skip list. Codes are validated when saved."""
+    codes = ",".join(f"'{c}'" for c in skipped(project) if re.fullmatch("[A-Z]{2}", c)) or "''"
+    g = "SELECT 1 FROM insight_tags z WHERE z.insight_id=i.id AND z.kind='geo'"
+    return f"NOT (EXISTS({g}) AND NOT EXISTS({g} AND z.tag NOT IN({codes})))"
+
+
 def top_posts(project, days=7, limit=50, with_ads=False, source_id=None, min_score=1.2):
     base, out = baselines(), []
+    ru = "RU" in skipped(project)
+    off = {r["message_id"] for r in db.rows(f"SELECT x.message_id FROM insight_sources x JOIN insights i ON i.id=x.insight_id WHERE i.project=? GROUP BY 1 "
+                                            f"HAVING SUM({not_skipped(project)})=0", (project,))}
     for r in db.rows("SELECT m.id,m.source_id,m.msg_id,m.ts,m.text,m.media,m.views,m.reactions,m.replies,m.label,s.title source,s.handle,s.tg_id "
                      "FROM messages m JOIN sources s ON s.id=m.source_id WHERE m.is_comment=0 AND s.kind='channel' AND s.active=1 AND s.project=? "
                      "AND m.ts>? AND (? IS NULL OR s.id=?)", (project, db.now() - days * DAY, source_id, source_id)):
         b = base.get(r["source_id"])
         if not b or (r["label"] in ("ads", "spam") and not with_ads):
+            continue
+        if r["id"] in off or r["label"] == "off" or ru and russia_only(r["text"]):
             continue
         if r["views"] / b < min_score or len(r["text"].strip()) < 15:
             continue
@@ -54,6 +72,8 @@ def insights(project, days=7, category="", tag="", geo="", min_use=0, fav=False,
             w.append("EXISTS(SELECT 1 FROM insight_tags t WHERE t.insight_id=i.id AND t.kind=? AND t.tag=?)"); a += [kind, v]
     if fav:
         w.append("i.fav=1")
+    elif geo not in skipped(project):
+        w.append(not_skipped(project))
     for word in q.split()[:6]:
         like = "%" + re.sub(r"([\\%_])", r"\\\1", word) + "%"
         w.append("(i.title LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\' OR i.details LIKE ? ESCAPE '\\')"); a += [like] * 3
@@ -83,7 +103,7 @@ def insights(project, days=7, category="", tag="", geo="", min_use=0, fav=False,
 
 def today(project, days=1):
     t = db.now() - days * DAY
-    q = "SELECT COUNT(*) FROM insights WHERE dup_of IS NULL AND project=? AND ts>?"
+    q = "SELECT COUNT(*) FROM insights i WHERE dup_of IS NULL AND project=? AND ts>? AND " + not_skipped(project)
     j = "FROM messages m JOIN sources s ON s.id=m.source_id WHERE s.project=? AND m.ts>?"
     return {"insights": db.val(q, (project, t)), "strong": db.val(q + " AND usefulness>=4", (project, t)),
             "messages": db.val("SELECT COUNT(*) " + j, (project, t)), "chats": db.val("SELECT COUNT(DISTINCT m.source_id) " + j, (project, t)),
@@ -93,7 +113,7 @@ def today(project, days=1):
 
 def trends(project, kind="tag", weeks=8, limit=60):
     now, by = db.now(), defaultdict(lambda: {"w": [0] * weeks, "chats": set()})
-    for r in db.rows("SELECT t.tag,i.ts,i.source_id,i.dup_of FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind=? AND i.project=? AND i.ts>? AND i.ts<=?",
+    for r in db.rows("SELECT t.tag,i.ts,i.source_id,i.dup_of FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind=? AND i.project=? AND i.ts>? AND i.ts<=? AND " + not_skipped(project),
                      (kind, project, now - weeks * 7 * DAY, now)):
         k = (now - r["ts"]) // (7 * DAY)
         if k < weeks:

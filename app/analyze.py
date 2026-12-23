@@ -245,6 +245,8 @@ async def analyze_chunk(src, since, max_msgs=120, max_chars=45000):
               "never a vague word like market-news or legislation.\n"
               f"- Our markets: {', '.join(markets())}. News that only concerns another single country is at most 2, unless it shows something that is likely to reach "
               "our markets or changes a platform everyone uses.\n"
+              f"- Skip: {', '.join(stats.skipped(src['project'])) or 'none'}. A message that only concerns the home market of these countries (their laws, courts, politics, local bookmakers) gives no insight: put it "
+              "in skip_refs. The language of a post says nothing about its market.\n"
               "- evidence: official = law, regulator or platform announcement; news = reported by media; data = measured numbers shown in the message; case = a described "
               "campaign; experience = first-hand claim without numbers.\n"
               "- One insight per separate finding. A digest post with many short items: take only the few that matter to us.\n"
@@ -254,7 +256,7 @@ async def analyze_chunk(src, since, max_msgs=120, max_chars=45000):
               'conditions, counter-opinions","category":one of ' + json.dumps(CATEGORIES[src["project"]]) + ',"tags":[2-5],"geos":[ISO two-letter codes],'
               '"evidence":one of ' + json.dumps(EVIDENCE) + ',"usefulness":1-5,"refs":[...]}],'
               '"ads":[{"advertiser":"brand name","offer":"one sentence","kind":one of ' + json.dumps(AD_KINDS) + ',"refs":[...]}],'
-              '"signal_refs":[messages with real substance],"spam_refs":[scams, bot floods, exchange offers]}. Empty lists are fine.')
+              '"signal_refs":[messages with real substance],"skip_refs":[messages only about countries on the Skip list],"spam_refs":[scams, bot floods, exchange offers]}. Empty lists are fine.')
     with db.conn() as c:
         c.executemany("UPDATE messages SET tries=tries+1 WHERE id=?", [(i,) for i in ids])
     try:
@@ -281,6 +283,8 @@ def save_analysis(src, msgs, ans):
     label, n, now = {}, 0, db.now()
     for r in refs(lst(ans, "spam_refs"), msgs):
         label[r] = "spam"
+    for r in refs(lst(ans, "skip_refs"), msgs):
+        label[r] = "off"
     for r in refs(lst(ans, "signal_refs"), msgs):
         label[r] = "signal"
     with db.conn() as c:

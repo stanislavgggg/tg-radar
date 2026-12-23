@@ -536,7 +536,7 @@ def reject(did: int, u=Depends(editor)):
 
 @app.get("/api/prompts", dependencies=V)
 def prompts():
-    return {"lang": analyze.language(), "markets": analyze.markets(), "items": [
+    return {"lang": analyze.language(), "markets": analyze.markets(), "skip": stats.skipped(), "items": [
         {"name": n, "text": analyze.prompt(n), "default": d,
          "history": db.rows("SELECT id,user,created,text FROM prompts WHERE name=? ORDER BY id DESC LIMIT 20", (n,))} for n, d in analyze.PROMPTS.items()]}
 
@@ -565,6 +565,7 @@ def save_lang(b: LangIn):
 
 class MarketsIn(BaseModel):
     markets: str = Field(max_length=200)
+    skip: str = Field("", max_length=200)
 
 
 @app.put("/api/markets")
@@ -572,9 +573,11 @@ def save_markets(b: MarketsIn, u=Depends(editor)):
     m = analyze.clean_geos(re.findall(r"[A-Za-z]+", b.markets), 20)
     if not m:
         raise HTTPException(422, "Enter two-letter country codes, for example: LT, LV, ES")
+    skip = [x for x in analyze.clean_geos(re.findall(r"[A-Za-z]+", b.skip), 40) if x not in m]
     db.kv_set("markets", m)
-    db.audit(u["login"], "change markets", ", ".join(m))
-    return {"markets": m}
+    db.kv_set("skip_markets", skip)
+    db.audit(u["login"], "change markets", f"ours: {', '.join(m)}; hidden: {', '.join(skip) or 'none'}")
+    return {"markets": m, "skip": skip}
 
 
 @app.get("/api/users", dependencies=A)

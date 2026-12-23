@@ -46,3 +46,20 @@ def same_story(a, b, geo_a=(), geo_b=()):
         return False
     common = len(x & y)
     return common >= 4 and common / min(len(x), len(y)) >= (0.55 if geo_a and geo_b else 0.7)
+
+
+# Only Russia needs a word rule: most sources are Russian-language, so its domestic news arrives daily, and posts have no country of their own.
+RU_NEWS = re.compile(r"росси|\bрф\b|госдум|роскомнадзор|\bркн\b|\bфнс\b|\bфас\b|цупис|\bераи\b|кпрф|лдпр|минфин|\bрпл\b|росфинмониторинг|мосбирж|\brussia|state duma|roskomnadzor", re.I)
+WIDER = re.compile(r"facebook|\bmeta\b|\bмета\b|google|гугл|tiktok|тикток|telegram ads|apple|латви|литв|эстони|испани|хорват|серби|польш|германи|итали|франци|португал|"
+                   r"румын|болгар|греци|бразил|мексик|аргентин|чили|перу|колумби|индия|индии|индию|инди[йс]|бангладеш|турци|казахстан|узбекистан|кыргыз|украин|британ|европ|латам|африк|"
+                   r"нигери|кени|австрали|канад|сша|latvia|lithuania|spain|croatia|serbia|brazil|europe|latam|india|\buk\b|\bcis\b|\bснг\b|worldwide", re.I)
+DISCLAIMER = re.compile(r"\([^)]{0,160}(?:запрещ|признан|экстремист)[^)]{0,160}\)|\*[^\n]{0,160}(?:запрещ|признан|экстремист)[^\n]*", re.I)
+
+
+def russia_only(text):
+    """News about the Russian home market. Anything that also names a platform or another country is kept: losing a useful post is worse."""
+    text = DISCLAIMER.sub("", text or "")
+    title = text.strip().split("\n")[0][:200]
+    if RU_NEWS.search(title):
+        return not WIDER.search(title)
+    return bool(RU_NEWS.search(text[:400]) or len(RU_NEWS.findall(text)) >= 2) and not WIDER.search(text)
