@@ -1,6 +1,6 @@
 import os, pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1]))
-os.environ.update(SECRET_KEY="k" * 40, ADMIN_PASSWORD="admin-pass-1", SCHEDULER="off", REQUEST_DELAY_MS="0", COOKIE_SECURE="off", TZ_NAME="Europe/Vilnius")
+os.environ.update(SECRET_KEY="k" * 40, ADMIN_PASSWORD="admin-pass-1", SCHEDULER="off", REQUEST_DELAY_MS="0", COOKIE_SECURE="off", ANALYZE_WAIT_H="2", TZ_NAME="Europe/Vilnius")
 import pytest
 from app import config, db, jobs, security
 

@@ -4,7 +4,7 @@ import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import analyze, collect, config, db, repost
+from . import analyze, collect, config, db, repost, vet
 
 log = logging.getLogger("jobs")
 running = {}
@@ -43,7 +43,7 @@ async def alert(name, e):
 
 async def do_collect(ids=None):
     r = await collect.collect_all(ids)
-    if r["sources"] and r["failed"] == r["sources"]:
+    if r["sources"] and r["failed"] == r["sources"] and (r["sources"] >= 3 or r["sources"] == db.val("SELECT COUNT(*) FROM sources WHERE active=1")):
         raise RuntimeError(f"None of the {r['sources']} sources could be read. See the errors in Sources.")
     return f"{r['new']} new messages from {r['sources']} sources" + (f", {r['failed']} failed" if r["failed"] else "")
 
@@ -73,17 +73,34 @@ async def do_nightly():
     return f"Backup made, {n} old messages removed"
 
 
-async def cycle():
-    await job("collect", do_collect)
+async def do_vet():
+    r = await vet.run()
+    return f"{r['checked']} channels checked: {r['added']} added, {r['review']} to review, {r['rejected']} rejected"
+
+
+async def collect_cycle(everything=False):
+    """Repost sources first and drafts straight after them, because a betting post goes stale while the other channels are read."""
+    hot = collect.due(True)
+    if hot:
+        await job("collect", lambda: do_collect(hot))
+        if config.ANTHROPIC_API_KEY:
+            await job("drafts", do_drafts)
+    rest = {r["id"] for r in db.rows("SELECT id FROM sources WHERE active=1")} - hot if everything else collect.due(False)
+    if rest:
+        await job("collect", lambda: do_collect(rest))
+
+
+async def think_cycle():
     if config.ANTHROPIC_API_KEY:
         await job("analyze", do_analyze)
-        if db.val("SELECT COUNT(*) FROM routes WHERE active=1"):
-            await job("drafts", do_drafts)
+    if vet.waiting():
+        await job("check new channels", do_vet)
     z = datetime.now(ZoneInfo(config.TZ))
     day = z.strftime("%Y-%m-%d")
     if db.kv_get("nightly") != day and z.hour >= 3:
         db.kv_set("nightly", day)
         await job("backup", do_nightly)
+        vet.from_discovery()
     if config.ANTHROPIC_API_KEY and z.hour >= config.DIGEST_HOUR:
         for p in ("market", "betting"):
             for kind, due in (("daily", True), ("weekly", z.weekday() == config.WEEKLY_WEEKDAY)):
@@ -93,13 +110,24 @@ async def cycle():
                     await job(f"{kind} digest, {p}", lambda p=p, kind=kind: do_digest(p, kind))
 
 
-async def scheduler():
+async def cycle(everything=False):
+    await collect_cycle(everything)
+    await think_cycle()
+
+
+async def loop(fn, minutes, delay=0):
+    await asyncio.sleep(delay)
     while True:
         try:
-            await cycle()
+            await fn()
         except Exception:
-            log.exception("cycle failed")
-        await asyncio.sleep(config.COLLECT_EVERY_MIN * 60)
+            log.exception("%s failed", fn.__name__)
+        await asyncio.sleep(minutes * 60)
+
+
+async def scheduler():
+    """Two independent loops: reading hundreds of channels with AI must not delay collection and reposts."""
+    await asyncio.gather(loop(collect_cycle, config.COLLECT_EVERY_MIN), loop(think_cycle, 10, 90))
 
 
 def start(coro):

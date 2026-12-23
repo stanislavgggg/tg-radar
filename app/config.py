@@ -24,6 +24,9 @@ TZ = s("TZ_NAME", "Europe/Vilnius")
 SCHEDULER = s("SCHEDULER", "on") == "on"
 
 COLLECT_EVERY_MIN = max(5, i("COLLECT_EVERY_MIN", 20))
+SLOW_EVERY_MIN = i("SLOW_EVERY_MIN", 60)       # channels without an active repost route
+MAX_SOURCES = i("MAX_SOURCES", 400)            # automatic selection stops adding here
+VET_PER_RUN = i("VET_PER_RUN", 60)
 BACKFILL_PAGES = i("BACKFILL_PAGES", 8)
 REQUEST_DELAY_MS = i("REQUEST_DELAY_MS", 1500)
 COMMENTS_PER_POST = i("COMMENTS_PER_POST", 80)
@@ -37,6 +40,7 @@ MODEL_FAST = s("MODEL_FAST", "claude-haiku-5-5")
 MODEL_SMART = s("MODEL_SMART", "claude-sonnet-5-6")
 AI_DAILY_TOKENS = i("AI_DAILY_TOKENS", 3_000_000)
 ANALYZE_DAYS = i("ANALYZE_DAYS", 14)
+ANALYZE_WAIT_H = i("ANALYZE_WAIT_H", 6)        # let a quiet channel gather a few posts before paying to read them
 
 BOT_TOKEN = s("PUBLISH_BOT_TOKEN")
 AUTO_PUBLISH = s("AUTO_PUBLISH", "off").lower() == "on"

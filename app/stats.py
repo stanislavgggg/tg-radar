@@ -67,9 +67,9 @@ def insights(project, days=7, category="", tag="", geo="", min_use=0, fav=False,
     tags, src = defaultdict(lambda: defaultdict(list)), defaultdict(list)
     for t in db.rows(f"SELECT * FROM insight_tags WHERE insight_id IN({ids}) ORDER BY rowid"):
         tags[t["insight_id"]][t["kind"]].append(t["tag"])
-    for m in db.rows("SELECT x.insight_id,m.msg_id,m.is_comment,m.text,m.views,p.msg_id parent,s.handle,s.tg_id FROM insight_sources x JOIN messages m ON "
+    for m in db.rows("SELECT x.insight_id,m.id,m.msg_id,m.is_comment,m.text,m.views,p.msg_id parent,s.handle,s.tg_id FROM insight_sources x JOIN messages m ON "
                      f"m.id=x.message_id JOIN sources s ON s.id=m.source_id LEFT JOIN messages p ON p.id=m.parent_id WHERE x.insight_id IN({ids}) ORDER BY m.ts"):
-        src[m["insight_id"]].append({"url": msg_url(m["handle"], m["tg_id"], m["msg_id"], m["is_comment"], m["parent"]), "text": m["text"][:280]})
+        src[m["insight_id"]].append({"id": m["id"], "url": msg_url(m["handle"], m["tg_id"], m["msg_id"], m["is_comment"], m["parent"]), "text": m["text"][:280]})
     for i in out:
         i.update(tags=tags[i["id"]]["tag"], geos=tags[i["id"]]["geo"], refs=src[i["id"]][:6])
     return out
@@ -182,12 +182,13 @@ def discover(project, days=45, limit=40):
     return sorted(out, key=lambda o: (len(o["by"]), 3 * o["forwards"] + o["mentions"]), reverse=True)[:limit]
 
 
-def search(project, q, days=60, source_id=None, limit=60):
-    words = re.findall(r"\w+", q.lower())[:8]
-    if not words:
+def search(project, q, days=60, source_id=None, limit=60, also=()):
+    # Every word is quoted, so nothing the person types is read as query syntax.
+    groups = [" ".join(f'"{w}"*' for w in re.findall(r"\w+", x.lower())[:8]) for x in (q, *also)]
+    fts = " OR ".join(f"({g})" for g in groups if g)
+    if not fts:
         return []
-    fts = " ".join(f'"{w}"*' for w in words)     # quoted, so nothing the person types is read as query syntax
-    out = db.rows("SELECT m.msg_id,m.is_comment,m.ts,m.text,m.views,p.msg_id parent,s.title source,s.handle,s.tg_id FROM messages_fts f JOIN messages m ON m.id=f.rowid "
+    out = db.rows("SELECT m.id,m.msg_id,m.is_comment,m.ts,m.text,m.views,p.msg_id parent,s.title source,s.handle,s.tg_id FROM messages_fts f JOIN messages m ON m.id=f.rowid "
                   "JOIN sources s ON s.id=m.source_id LEFT JOIN messages p ON p.id=m.parent_id WHERE messages_fts MATCH ? AND s.project=? AND m.ts>? "
                   "AND (? IS NULL OR s.id=?) ORDER BY m.ts DESC LIMIT ?", (fts, project, db.now() - days * DAY, source_id, source_id, limit))
     for r in out:

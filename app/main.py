@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, analyze, config, db, jobs, repost, security, stats, telegram
+from . import __version__, analyze, config, db, jobs, repost, security, stats, telegram, vet
 from .parser import clean_handle
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -34,6 +34,10 @@ async def lifespan(app):
             db.run("INSERT OR IGNORE INTO sources(handle,title,project,kind,created) VALUES(?,?,?,?,?)",
                    (x["handle"], x["title"], x["project"], x["kind"], db.now()))
         db.kv_set("seeded", True)
+    if not db.kv_get("candidates_seeded"):
+        for p, handles in json.loads((HERE / "seed_candidates.json").read_text()).items():
+            vet.add(handles, p, "catalogue")
+        db.kv_set("candidates_seeded", True)
     t = asyncio.create_task(jobs.scheduler()) if config.SCHEDULER else None
     yield
     if t:
@@ -130,7 +134,7 @@ def logout(req: Request, res: Response):
 
 @app.get("/api/me")
 def me(u=Depends(viewer)):
-    return {**u, "categories": analyze.CATEGORIES, "ad_kinds": analyze.AD_KINDS, "pending": db.val("SELECT COUNT(*) FROM drafts WHERE status='pending'"),
+    return {**u, "content_lang": analyze.language(), "categories": analyze.CATEGORIES, "ad_kinds": analyze.AD_KINDS, "pending": db.val("SELECT COUNT(*) FROM drafts WHERE status='pending'"),
             "last_collect": db.val("SELECT MAX(finished) FROM jobs WHERE name='collect' AND ok=1"), "running": list(jobs.running),
             "ai": bool(config.ANTHROPIC_API_KEY), "auto_publish": config.AUTO_PUBLISH, "tz": config.TZ,
             "problem": db.val("SELECT detail FROM jobs j WHERE ok=0 AND name IN('collect','analyze','drafts') AND id=(SELECT MAX(id) FROM jobs WHERE name=j.name "
@@ -241,8 +245,23 @@ def discover(project: Project):
 
 
 @app.get("/api/search", dependencies=V)
-def search(project: Project, q: str, days: int = 60, source: Optional[int] = None):
-    return stats.search(project, q[:200], max(1, min(days, 3650)), source)
+async def search(project: Project, q: str, days: int = 60, source: Optional[int] = None, ru: bool = False):
+    also, note = [], ""
+    if ru and not re.search("[а-яё]", q, re.I):
+        try:
+            also = await analyze.russian_queries(q)
+        except analyze.AIError as e:
+            note = str(e)                 # the plain search still works
+    return {"items": stats.search(project, q[:200], max(1, min(days, 3650)), source, also=also), "also": also, "note": note}
+
+
+class TranslateIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=50)
+
+
+@app.post("/api/translate", dependencies=V)
+async def translate(b: TranslateIn):
+    return await analyze.translate(b.ids)
 
 
 # ---------------------------------------------------------------- sources and accounts
@@ -293,6 +312,47 @@ def patch_source(sid: int, b: SourcePatch, u=Depends(editor)):
 def del_source(sid: int, u=Depends(editor)):
     db.audit(u["login"], "delete source", db.val("SELECT title FROM sources WHERE id=?", (sid,)))
     return {"ok": db.run("DELETE FROM sources WHERE id=?", (sid,))}
+
+
+@app.get("/api/candidates", dependencies=V)
+def candidates(project: Project, status: Literal["new", "review", "added", "rejected"] = "review"):
+    return {"counts": {r["status"]: r["n"] for r in db.rows("SELECT status,COUNT(*) n FROM candidates WHERE project=? GROUP BY status", (project,))},
+            "items": db.rows("SELECT handle,origin,status,title,members,last_post,per_week,fit,reason FROM candidates WHERE project=? AND status=? "
+                             "ORDER BY fit DESC,members DESC LIMIT 400", (project, status))}
+
+
+class ListIn(BaseModel):
+    handles: str = Field(max_length=60000)
+    project: Project
+
+
+@app.post("/api/candidates")
+async def add_candidates(b: ListIn, u=Depends(editor)):
+    new, known, bad = vet.add(b.handles.replace(",", " ").replace(";", " ").split(), b.project, "list")
+    if new:
+        db.audit(u["login"], "queue channels for checking", new)
+        jobs.start(jobs.job("check new channels", jobs.do_vet))
+    return {"queued": new, "known": known, "bad": bad[:20]}
+
+
+class Decide(BaseModel):
+    handles: list[str] = Field(max_length=400)
+    add: bool
+
+
+@app.post("/api/candidates/decide")
+async def decide(b: Decide, u=Depends(editor)):
+    ids = []
+    for h in b.handles:
+        if b.add:
+            ids.append(vet.accept(h))
+        else:
+            vet.settle(h, "rejected", f"Rejected by {u['login']}")
+    ids = {i for i in ids if i}
+    db.audit(u["login"], "add channels" if b.add else "reject channels", ", ".join(b.handles))
+    if ids:
+        jobs.start(jobs.job("first read", lambda: jobs.do_collect(ids)))
+    return {"added": len(ids)}
 
 
 @app.post("/api/ignore/{handle}", dependencies=E)
@@ -597,7 +657,7 @@ async def self_check():
 async def collect_now(u=Depends(editor)):
     if "collect" in jobs.running or "analyze" in jobs.running:
         raise HTTPException(409, "Already running")
-    jobs.start(jobs.cycle())
+    jobs.start(jobs.cycle(True))
     return {"ok": True}
 
 

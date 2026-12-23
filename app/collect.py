@@ -119,6 +119,19 @@ async def collect_one(web, accounts, src):
     return new
 
 
+def due(hot=None):
+    """Sources to read now. Repost sources every time, the rest every SLOW_EVERY_MIN, broken ones once a day."""
+    out = []
+    for s in db.rows("SELECT s.id,s.last_ok,s.fails,s.last_try,EXISTS(SELECT 1 FROM routes r WHERE r.source_id=s.id AND r.active=1) hot "
+                     "FROM sources s WHERE s.active=1"):
+        if hot is not None and bool(s["hot"]) != hot:
+            continue
+        wait = 86400 if s["fails"] >= 5 else 0 if s["hot"] else config.SLOW_EVERY_MIN * 60 - 120
+        if db.now() - (s["last_try"] or 0) >= wait:
+            out.append(s["id"])
+    return set(out)
+
+
 async def collect_all(ids=None):
     async with _lock:
         srcs = [s for s in db.rows("SELECT * FROM sources WHERE active=1 ORDER BY COALESCE(last_ok,0)") if ids is None or s["id"] in ids]
@@ -126,6 +139,7 @@ async def collect_all(ids=None):
         try:
             async with http_client() as web:
                 for s in srcs:
+                    db.run("UPDATE sources SET last_try=? WHERE id=?", (db.now(), s["id"]))
                     try:
                         total += await collect_one(web, accounts, s)
                     except Exception as e:

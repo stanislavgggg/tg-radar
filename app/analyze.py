@@ -47,6 +47,11 @@ PROMPTS = {
     "weekly": (
         "Write the weekly report for the marketing lead: what is moving in the market and what the team should test next week. A test must be the "
         "smallest version that gives an answer, with one metric to look at. Popular does not mean profitable: say what is still unknown."),
+    "selection": (
+        "Decide whether a Telegram channel is worth reading every day for our team. For the market space we want traffic, media buying, creatives, "
+        "Telegram growth, iGaming offers, payments and regulation, written by practitioners or industry media. For the betting space we want channels "
+        "that publish their own picks, previews or analysis with some explanation. Not wanted: job boards, channels that are mostly their own "
+        "advertising, memes, general crypto or news, link dumps, and channels promising guaranteed wins or fixed matches."),
     "rewrite": (
         "Turn a betting channel's post into an original post for our own channel. Friendly, short and matter-of-fact, like a knowledgeable "
         "friend. Lead with the match and the idea, then the reason, then the odds."),
@@ -79,10 +84,11 @@ def tokens_today():
     return db.val("SELECT COALESCE(SUM(tok_in+tok_out),0) FROM ai_usage WHERE day=?", (today(),))
 
 
-async def ask(model, system, data, max_tokens=8000):
+async def ask(model, system, data, max_tokens=8000, urgent=False):
     if not config.ANTHROPIC_API_KEY:
         raise AIUnavailable("ANTHROPIC_API_KEY is not set")
-    if tokens_today() >= config.AI_DAILY_TOKENS:
+    # Bulk reading may use 80% of the day's tokens; the rest is kept for reposts and digests, which can't wait.
+    if tokens_today() >= config.AI_DAILY_TOKENS * (0.8 if model == config.MODEL_FAST != config.MODEL_SMART and not urgent else 1):
         raise AIUnavailable("Today's AI limit is used up (AI_DAILY_TOKENS). It resets at midnight UTC.")
     payload = json.dumps(data, ensure_ascii=False).replace("</data", "<\\/data")
     r = None
@@ -156,26 +162,34 @@ def score5(v):
 
 # ---------------------------------------------------------------- insights
 
-async def analyze_new(max_chunks=4):
+async def analyze_new(max_chunks=4, parallel=4):
     """Goes round the sources so one busy chat can't hold up the rest. Returns (messages, insights)."""
     async with _lock:
         since, done, found, errors = db.now() - config.ANALYZE_DAYS * 86400, 0, 0, []
         db.run("UPDATE messages SET label='chatter', analyzed=? WHERE analyzed IS NULL AND length(trim(text))<15", (db.now(),))
-        for _ in range(max_chunks):
-            busy = False
-            for s in db.rows("SELECT s.id,s.title,s.project,s.kind,COUNT(*) n,MIN(m.ts) oldest FROM messages m JOIN sources s ON s.id=m.source_id "
-                             "WHERE s.active=1 AND m.analyzed IS NULL AND m.tries<3 AND m.ts>? GROUP BY s.id", (since,)):
-                if s["n"] < 40 and s["oldest"] > db.now() - 2 * 3600:
-                    continue           # let a short thread finish before paying to read it
+        gate, down = asyncio.Semaphore(parallel), []
+
+        async def one(s):
+            async with gate:
+                if down:
+                    return None
                 try:
-                    n, f = await analyze_chunk(s, since)
-                except AIUnavailable:
-                    raise
+                    return await analyze_chunk(s, since)
+                except AIUnavailable as e:
+                    down.append(e)
                 except AIError as e:
                     errors.append(f"{s['title']}: {e}")
-                    continue
-                done, found, busy = done + n, found + f, True
-            if not busy:
+
+        for _ in range(max_chunks):
+            todo = [s for s in db.rows(
+                "SELECT s.id,s.title,s.project,s.kind,COUNT(*) n,MIN(m.ts) oldest FROM messages m JOIN sources s ON s.id=m.source_id "
+                "WHERE s.active=1 AND m.analyzed IS NULL AND m.tries<3 AND m.ts>? GROUP BY s.id", (since,))
+                if s["n"] >= 40 or s["oldest"] <= db.now() - config.ANALYZE_WAIT_H * 3600]
+            good = [r for r in await asyncio.gather(*(one(s) for s in todo)) if r]
+            done, found = done + sum(r[0] for r in good), found + sum(r[1] for r in good)
+            if down:
+                raise down[0]
+            if not good:
                 break
         if errors and not done:
             raise AIError("; ".join(errors)[:400])
@@ -361,3 +375,45 @@ async def rewrite(text, lang, now_local):
               'Return {"usable":bool,"reason":"in English, if not usable","kind":"pick|preview|news|result|other","event_time":"ISO 8601 with offset, only if '
               'the source states date and time clearly, otherwise null","text":"the post"}')
     return await ask(config.MODEL_SMART, system, {"post": text[:3500]}, 4000)
+
+
+# ---------------------------------------------------------------- translation, only for what a person opens
+
+GLOSSARY = ("Industry slang (Russian): залив, лить = running traffic; связка = working combination of source, creative and offer; крео = creatives; "
+            "гембла = gambling; депы = deposits; слить = lose money on a campaign; апрув = approval rate; прокладка = pre-landing; "
+            "УБТ = organic (free) traffic; ГЕО = country; ПП, партнёрка = affiliate programme; баер = media buyer; шейв = under-reporting conversions.")
+
+
+async def translate(ids):
+    """Each message is translated once per language and then served to everybody from the database."""
+    lang, out = language(), {}
+    marks = ",".join("?" * len(ids))
+    for r in db.rows(f"SELECT message_id,text FROM translations WHERE lang=? AND message_id IN({marks})", (lang, *ids)):
+        out[r["message_id"]] = r["text"]
+    todo = [{"id": r["id"], "text": r["text"][:3500]} for r in db.rows(f"SELECT id,text FROM messages WHERE id IN({marks}) AND trim(text)<>''", ids) if r["id"] not in out]
+    while todo:
+        part, size = [], 0
+        while todo and (not part or size + len(todo[0]["text"]) <= 9000):
+            size += len(todo[0]["text"])
+            part.append(todo.pop(0))
+        ans = await ask(config.MODEL_FAST, f"Translate each message into natural {lang}. Keep line breaks, numbers, links, brand names and @handles unchanged. "
+                        f"Add nothing and leave nothing out. {GLOSSARY}\n" + 'Return {"items":[{"id":int,"text":"translation"}]}', part, 12000, urgent=True)
+        want = {p["id"] for p in part}
+        for x in lst(ans, "items"):
+            if isinstance(x, dict) and x.get("id") in want and txt(x.get("text"), 1):
+                out[x["id"]] = txt(x["text"], 8000)
+                db.run("INSERT OR REPLACE INTO translations SELECT id,?,? FROM messages WHERE id=?", (lang, out[x["id"]], x["id"]))
+    return out
+
+
+async def russian_queries(q):
+    """Turns a search in another language into Russian word stems. A few dozen tokens, remembered for next time."""
+    key = "ru_query:" + " ".join(q.lower().split())
+    known = db.kv_get(key)
+    if known is None:
+        ans = await ask(config.MODEL_FAST, "The user searches Russian-language Telegram messages about traffic, iGaming and betting. Turn the query into up to 4 Russian "
+                        "variants people in this industry would really write, slang included. Cut each word to its unchanging stem, because search matches word beginnings. "
+                        f"{GLOSSARY}\n" + 'Return {"queries":["..."]}', {"query": q[:200]}, 2000, urgent=True)
+        known = [txt(x, 80) for x in lst(ans, "queries") if isinstance(x, str)][:4]
+        db.kv_set(key, known)
+    return known

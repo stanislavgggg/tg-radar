@@ -14,6 +14,7 @@ original posts for our own channels. Two separate spaces: **iGaming and marketin
 | Search | Full text of all messages and comments |
 | Reposts | Drafts to approve, and routes from a source to our channel |
 | Sources | Size, activity, value of each channel, and new channels found through forwards |
+| Find channels | Any list of channels, checked and sorted automatically |
 | Settings | Telegram accounts, editable prompts with history, people and roles, system state |
 
 ## Deploy on Railway
@@ -35,6 +36,29 @@ need an account: **Settings → Telegram accounts**, enter the phone and the cod
 already be a member of private ones. The service never joins, writes, reacts or marks as read; private conversations are
 not listed; authors of comments are not stored. Sessions are encrypted. When Telegram asks an account to slow down, the
 service rests it.
+
+## Hundreds of channels
+
+`app/seed_candidates.json` holds over 200 addresses collected from public catalogues. They are **not verified by hand**: the
+service checks them itself after the first start, up to `VET_PER_RUN` (60) at a time.
+
+1. Rules: has a public page, a post within 21 days, 200+ subscribers, enough text.
+2. The AI reads recent posts and rates the fit. 4-5 is added, 3 waits for a person in **Find channels**, 1-2 is rejected.
+
+Paste more lists on the same page. Every night, channels that at least two of our sources forward or mention are queued
+too. Automatic adding stops at `MAX_SOURCES` (400). What counts as a good channel is the prompt "Choosing channels".
+
+Sources with an active repost route are read every `COLLECT_EVERY_MIN` (20), the rest every `SLOW_EVERY_MIN` (60), and a
+channel that failed 5 times in a row once a day. AI work runs in its own loop, so it never delays reposts. Bulk reading may
+use 80% of `AI_DAILY_TOKENS`; the rest is kept for reposts and digests. After a large import the first analysis can take
+several days to catch up within that limit: Settings → System shows how many messages are waiting.
+
+## Languages
+
+Sources can be in any language; the team doesn't have to read them. Insights, ads, digests and reports are written
+straight in the team language (Settings → Prompts, English by default), at no extra cost. Raw posts are **not** translated
+in bulk: a reader presses Translate, the text is translated once and then shown to everybody from the database. Search can
+also look for Russian equivalents of the query. The interface is in English and Russian, each person chooses.
 
 ## Reposts
 

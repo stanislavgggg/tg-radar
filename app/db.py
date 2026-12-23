@@ -58,6 +58,15 @@ CREATE TABLE jobs(id INTEGER PRIMARY KEY, name TEXT, started INTEGER, finished I
 CREATE TABLE ai_usage(day TEXT, model TEXT, calls INTEGER, tok_in INTEGER, tok_out INTEGER, PRIMARY KEY(day,model));
 CREATE TABLE audit(id INTEGER PRIMARY KEY, ts INTEGER, user TEXT, action TEXT, detail TEXT);
 CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);
+""", """
+CREATE TABLE candidates(handle TEXT PRIMARY KEY COLLATE NOCASE, project TEXT NOT NULL, origin TEXT, status TEXT NOT NULL DEFAULT 'new'
+  CHECK(status IN('new','review','added','rejected')), title TEXT, members INTEGER, last_post INTEGER, per_week REAL, fit INTEGER, reason TEXT,
+  sample TEXT, tries INTEGER DEFAULT 0, checked INTEGER, created INTEGER);
+CREATE INDEX candidates_status ON candidates(status);
+ALTER TABLE sources ADD COLUMN last_try INTEGER;
+""", """
+CREATE TABLE translations(message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE, lang TEXT, text TEXT, PRIMARY KEY(message_id,lang));
+CREATE TRIGGER m_tr AFTER UPDATE OF text ON messages BEGIN DELETE FROM translations WHERE message_id=new.id; END;
 """]
 
 
