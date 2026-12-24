@@ -55,7 +55,7 @@ def test_blocking_ends_sessions(c):
 def test_pages_answer(c):
     sign(c); r = c.post("/api/sources", headers=H, json={"handles": "@abcd, t.me/abcd t.me/+x", "project": "market"}).json(); assert (r["added"], r["bad"]) == (1, ["t.me/+x"])
     s = src(); db.save_messages(s, [msg(i, views=100 + i, age_h=30) for i in range(1, 9)])
-    for p in ("today?project=market", "weekly?project=market", "insights?project=market&q=50%25_", "trends?project=market", "posts?project=market", "ads?project=betting", "sources?project=market", f"sources/{s}",
+    for p in ("today?project=market", "signals?project=market&period=24h", "weekly?project=market", "insights?project=market&q=50%25_", "trends?project=market", "posts?project=market", "ads?project=betting", "sources?project=market", f"sources/{s}",
               "discover?project=market", "search?project=market&q=traffic", "candidates?project=market&status=new", "accounts", "external", "routes", "drafts", "prompts", "users", "system", "me"):
         assert c.get("/api/" + p).status_code == 200, p
     assert c.get("/api/sources/999").status_code == 404 and c.get("/api/insights?project=nope").status_code == 422

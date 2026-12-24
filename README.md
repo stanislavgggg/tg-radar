@@ -7,6 +7,7 @@ channels. Two separate spaces: **iGaming and marketing**, and **Betting**.
 | Page | What it answers |
 |---|---|
 | Today | What happened in 24 hours, plus the morning digest with an archive |
+| Signals | Where independent sources meet: packed bubbles sized by how many sources covered the same story |
 | Weekly report | What is moving and what to test next week |
 | Insights | Separate findings with category, evidence, usefulness 1-5 and links to the messages |
 | Trends | Topics and GEOs against last week, over 8 weeks, and in how many chats |

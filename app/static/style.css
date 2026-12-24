@@ -43,3 +43,22 @@ details{margin-top:6px}summary{cursor:pointer;color:var(--acc);font-size:14px;wi
 @media(max-width:1050px){.split,.split.r{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:760px){.shell{grid-template-columns:minmax(0,1fr)}.side{position:static;height:auto;padding:12px 14px}.side nav,.side .foot{display:none}.side.open nav,.side.open .foot{display:grid}.side select{margin:8px 0 0}.brand{padding:0}.menu{display:block;margin-left:auto;background:none;border:1px solid #5b7b8f;color:#fff;border-radius:6px;padding:4px 11px}main{padding:18px 15px 60px}.two{grid-template-columns:minmax(0,1fr)}.item{grid-template-columns:32px minmax(0,1fr) 24px;gap:9px}.panel{padding:14px 15px}}
 mark{background:var(--warnbg);color:inherit;border-radius:3px;padding:0 1px}
+.sigmap{position:relative;min-height:420px}
+.sigmap svg{display:block;width:100%;height:auto;max-height:72vh}
+.sigmap .bubble{cursor:pointer;outline:none}
+.sigmap .bubble circle{transition:filter .15s,stroke-width .15s}
+.sigmap .bubble:hover circle,.sigmap .bubble:focus-visible circle{filter:brightness(1.08)}
+.sigmap .bubble:focus-visible circle:first-of-type{stroke:#fff;stroke-width:3}
+.sigmap text{pointer-events:none;font-weight:650;fill:#fff;paint-order:stroke;stroke:rgba(0,0,0,.35);stroke-width:3px}
+.sigmap .sub{font-weight:500;font-size:11px;opacity:.95}
+.legend{display:flex;flex-wrap:wrap;gap:8px 14px;margin:0 0 12px}
+.legend button,.legend span{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--mut)}
+.legend i{width:10px;height:10px;border-radius:50%;display:inline-block}
+.drawer-bg{position:fixed;inset:0;background:rgba(8,16,22,.45);z-index:20}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(440px,100vw);background:var(--panel);border-left:1px solid var(--line);z-index:21;overflow:auto;padding:20px 20px 40px;box-shadow:-12px 0 40px rgba(0,0,0,.18)}
+.drawer h2{margin-bottom:8px}
+.drawer .close{float:right}
+.platrow{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.sigitem{padding:12px 0;border-top:1px solid var(--line)}
+.sigitem:first-child{border-top:0}
+@media(max-width:760px){.sigmap{min-height:320px}.drawer{width:100vw;border-left:0}}
