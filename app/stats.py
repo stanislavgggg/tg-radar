@@ -12,7 +12,11 @@ DAY = 86400
 MIN_BASE = 5      # fewer mature posts than this: no baseline, so no score
 
 
-def msg_url(handle, tg_id, msg_id, is_comment=0, parent_msg=None):
+def msg_url(handle, tg_id, msg_id, is_comment=0, parent_msg=None, url="", platform="telegram"):
+    if url:
+        return url
+    if platform and platform != "telegram":
+        return ""
     if is_comment:
         return f"{msg_url(handle, tg_id, parent_msg)}?comment={msg_id}" if parent_msg and handle else ""
     if handle:
@@ -47,7 +51,7 @@ def top_posts(project, days=7, limit=50, with_ads=False, source_id=None, min_sco
     ru = "RU" in skipped(project)
     off = {r["message_id"] for r in db.rows(f"SELECT x.message_id FROM insight_sources x JOIN insights i ON i.id=x.insight_id WHERE i.project=? GROUP BY 1 "
                                             f"HAVING SUM({not_skipped(project)})=0", (project,))}
-    for r in db.rows("SELECT m.id,m.source_id,m.msg_id,m.ts,m.text,m.media,m.views,m.reactions,m.replies,m.label,s.title source,s.handle,s.tg_id "
+    for r in db.rows("SELECT m.id,m.source_id,m.msg_id,m.ts,m.text,m.media,m.views,m.reactions,m.replies,m.label,m.url,s.title source,s.handle,s.tg_id,s.platform "
                      "FROM messages m JOIN sources s ON s.id=m.source_id WHERE m.is_comment=0 AND s.kind='channel' AND s.active=1 AND s.project=? "
                      "AND m.ts>? AND (? IS NULL OR s.id=?)", (project, db.now() - days * DAY, source_id, source_id)):
         b = base.get(r["source_id"])
@@ -57,7 +61,8 @@ def top_posts(project, days=7, limit=50, with_ads=False, source_id=None, min_sco
             continue
         if r["views"] / b < min_score or len(r["text"].strip()) < 15:
             continue
-        r.update(score=round(r["views"] / b, 2), young=r["ts"] > db.now() - DAY, url=msg_url(r["handle"], r["tg_id"], r["msg_id"]))
+        r.update(score=round(r["views"] / b, 2), young=r["ts"] > db.now() - DAY,
+                 url=msg_url(r["handle"], r["tg_id"], r["msg_id"], url=r.get("url") or "", platform=r.get("platform") or "telegram"))
         out.append(r)
     return sorted(out, key=lambda r: r["score"], reverse=True)[:limit]
 
@@ -81,7 +86,7 @@ def insights(project, days=7, category="", tag="", geo="", min_use=0, fav=False,
     if count:
         return {r["category"]: r["n"] for r in db.rows(f"SELECT i.category,COUNT(*) n FROM insights i WHERE {where} GROUP BY 1 ORDER BY n DESC", a)}
     order = "i.usefulness DESC,i.ts DESC" if sort == "use" else "i.ts DESC"
-    out = db.rows(f"SELECT i.*,s.title source,s.handle,s.tg_id FROM insights i JOIN sources s ON s.id=i.source_id WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+    out = db.rows(f"SELECT i.*,s.title source,s.handle,s.tg_id,s.platform FROM insights i JOIN sources s ON s.id=i.source_id WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                   a + [limit, offset])
     if not out:
         return out
@@ -89,9 +94,9 @@ def insights(project, days=7, category="", tag="", geo="", min_use=0, fav=False,
     tags, src = defaultdict(lambda: defaultdict(list)), defaultdict(list)
     for t in db.rows(f"SELECT * FROM insight_tags WHERE insight_id IN({ids}) ORDER BY rowid"):
         tags[t["insight_id"]][t["kind"]].append(t["tag"])
-    for m in db.rows("SELECT x.insight_id,m.id,m.msg_id,m.is_comment,m.text,m.views,p.msg_id parent,s.handle,s.tg_id FROM insight_sources x JOIN messages m ON "
+    for m in db.rows("SELECT x.insight_id,m.id,m.msg_id,m.is_comment,m.text,m.views,m.url,p.msg_id parent,s.handle,s.tg_id,s.platform FROM insight_sources x JOIN messages m ON "
                      f"m.id=x.message_id JOIN sources s ON s.id=m.source_id LEFT JOIN messages p ON p.id=m.parent_id WHERE x.insight_id IN({ids}) ORDER BY m.ts"):
-        src[m["insight_id"]].append({"id": m["id"], "url": msg_url(m["handle"], m["tg_id"], m["msg_id"], m["is_comment"], m["parent"]), "text": m["text"][:280]})
+        src[m["insight_id"]].append({"id": m["id"], "url": msg_url(m["handle"], m["tg_id"], m["msg_id"], m["is_comment"], m["parent"], m.get("url") or "", m.get("platform") or "telegram"), "text": m["text"][:280]})
     also = defaultdict(list)
     for r in db.rows(f"SELECT i.id,i.dup_of,i.source_id,s.title source FROM insights i JOIN sources s ON s.id=i.source_id WHERE i.dup_of IN({ids}) GROUP BY i.dup_of,i.source_id"):
         also[r["dup_of"]].append({"source_id": r["source_id"], "source": r["source"]})
@@ -132,13 +137,13 @@ def history_weeks(project):
 
 def ads(project, days=7, kind=""):
     by = {}
-    for r in db.rows("SELECT a.*,s.title source,s.handle,s.tg_id,m.msg_id,m.is_comment,p.msg_id parent FROM ads a JOIN sources s ON s.id=a.source_id "
+    for r in db.rows("SELECT a.*,s.title source,s.handle,s.tg_id,s.platform,m.msg_id,m.is_comment,m.url,p.msg_id parent FROM ads a JOIN sources s ON s.id=a.source_id "
                      "JOIN messages m ON m.id=a.message_id LEFT JOIN messages p ON p.id=m.parent_id WHERE a.project=? AND a.ts>? AND (?='' OR a.kind=?) ORDER BY a.ts DESC",
                      (project, db.now() - days * DAY, kind, kind)):
         x = by.setdefault(r["adv_key"], {"advertiser": r["advertiser"], "times": 0, "kinds": [], "offers": [], "chats": [], "last": r["ts"], "links": []})
         x["times"] += 1
         for k, v, n in (("kinds", r["kind"], 3), ("offers", r["offer"], 3), ("chats", r["source"], 8),
-                        ("links", msg_url(r["handle"], r["tg_id"], r["msg_id"], r["is_comment"], r["parent"]), 3)):
+                        ("links", msg_url(r["handle"], r["tg_id"], r["msg_id"], r["is_comment"], r["parent"], r.get("url") or "", r.get("platform") or "telegram"), 3)):
             if v and v not in x[k] and len(x[k]) < n:
                 x[k].append(v)
     return sorted(by.values(), key=lambda x: (len(x["chats"]), x["times"], x["last"]), reverse=True)
@@ -215,7 +220,7 @@ def search(project, q, days=60, source_id=None, limit=60, also=()):
     if not fts:
         return []
     out, seen = [], {}
-    for r in db.rows("SELECT m.id,m.msg_id,m.is_comment,m.ts,m.text,m.views,p.msg_id parent,s.title source,s.handle,s.tg_id,snippet(messages_fts,0,char(2),char(3),'…',45) hit "
+    for r in db.rows("SELECT m.id,m.msg_id,m.is_comment,m.ts,m.text,m.views,m.url,p.msg_id parent,s.title source,s.handle,s.tg_id,s.platform,snippet(messages_fts,0,char(2),char(3),'…',45) hit "
                      "FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid JOIN sources s ON s.id=m.source_id LEFT JOIN messages p ON p.id=m.parent_id "
                      "WHERE messages_fts MATCH ? AND s.project=? AND m.ts>? AND (? IS NULL OR s.id=?) ORDER BY m.ts DESC LIMIT ?",
                      (fts, project, db.now() - days * DAY, source_id, source_id, limit * 2)):
@@ -224,7 +229,7 @@ def search(project, q, days=60, source_id=None, limit=60, also=()):
             if r["source"] not in seen[key]["copies"] and r["source"] != seen[key]["source"]:
                 seen[key]["copies"].append(r["source"])
             continue
-        r.update(url=msg_url(r["handle"], r["tg_id"], r["msg_id"], r["is_comment"], r["parent"]), copies=[])
+        r.update(url=msg_url(r["handle"], r["tg_id"], r["msg_id"], r["is_comment"], r["parent"], r.get("url") or "", r.get("platform") or "telegram"), copies=[])
         seen[key] = r
         out.append(r)
     return out[:limit]

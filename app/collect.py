@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import httpx
 from telethon import errors
 
-from . import config, db, telegram
+from . import config, db, external, telegram
 from .parser import NoPreview, parse_page
 
 log = logging.getLogger("collect")
@@ -81,7 +81,22 @@ class Accounts:
             await c.disconnect()
 
 
+async def collect_external(web, src):
+    page = await external.fetch(web, src)
+    new = db.save_messages(src["id"], page["items"])
+    with db.conn() as c:
+        c.execute("UPDATE sources SET title=COALESCE(NULLIF(?,''),title), members=COALESCE(?,members), last_ok=?, last_error=NULL, fails=0, "
+                  "feed_url=COALESCE(NULLIF(?,''),feed_url) WHERE id=?",
+                  (page.get("title") or "", page.get("members"), db.now(), page.get("feed_url") or "", src["id"]))
+        if page.get("members"):
+            c.execute("INSERT INTO members_history VALUES(?,?,?) ON CONFLICT DO UPDATE SET members=excluded.members",
+                      (src["id"], datetime.now(timezone.utc).strftime("%Y-%m-%d"), page["members"]))
+    return new
+
+
 async def collect_one(web, accounts, src):
+    if (src.get("platform") or "telegram") != "telegram":
+        return await collect_external(web, src)
     known = db.val("SELECT COALESCE(MAX(msg_id),0) FROM messages WHERE source_id=? AND is_comment=0", (src["id"],))
     aid = None
     try:
@@ -145,6 +160,8 @@ async def collect_all(ids=None):
                     except Exception as e:
                         failed += 1
                         msg = telegram.human(e) if isinstance(e, errors.RPCError) else str(e) or type(e).__name__
+                        if (s.get("platform") or "telegram") != "telegram":
+                            msg = str(e) or type(e).__name__
                         log.warning("%s: %s", s["handle"] or s["title"], msg)
                         db.run("UPDATE sources SET last_error=?, fails=fails+1 WHERE id=?", (msg[:300], s["id"]))
                     await asyncio.sleep(config.REQUEST_DELAY_MS / 1000)
