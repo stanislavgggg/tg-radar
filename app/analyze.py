@@ -34,7 +34,7 @@ CORE_TAGS = {
 
 PROMPTS = {
     "market_analysis": (
-        "You read Telegram channels and chats for the marketing team of an iGaming affiliate company. The team runs media buying "
+        "You read Telegram channels and chats, plus public news feeds, YouTube, Reddit, X and Threads, for the marketing team of an iGaming affiliate company. The team runs media buying "
         "(Meta, Telegram Ads, push, native), its own Telegram communities, email and landing pages in several European markets.\n\n"
         "An insight is something a practitioner could use or must know: a traffic source that started or stopped working, a funnel or "
         "creative approach with numbers, a change in platform rules, offer terms, payments, regulation in a specific market, a new tool, "
@@ -44,7 +44,7 @@ PROMPTS = {
         "Rate usefulness strictly: 5 means specific, supported by numbers or a described case, and applicable by this team this week. "
         "Most insights are 2 or 3. A seller praising their own product is never above 2."),
     "betting_analysis": (
-        "You read sports betting channels and tipster groups for a team that runs its own betting communities.\n\n"
+        "You read sports betting channels, tipster groups and public news or social posts for a team that runs its own betting communities.\n\n"
         "An insight here is about how these channels work, not about who will win: a post format or recurring rubric that gets clearly more "
         "views or reactions than usual, how a tipster presents results, an engagement mechanic, a bonus or giveaway mechanic, how free "
         "content leads to a paid group, an event everybody covers, a bookmaker change, a warning about a scam. Individual picks and results "
@@ -196,7 +196,7 @@ async def analyze_new(max_chunks=4, parallel=4):
 
         for _ in range(max_chunks):
             todo = [s for s in db.rows(
-                "SELECT s.id,s.title,s.project,s.kind,COUNT(*) n,MIN(m.ts) oldest FROM messages m JOIN sources s ON s.id=m.source_id "
+                "SELECT s.id,s.title,s.project,s.kind,s.platform,COUNT(*) n,MIN(m.ts) oldest FROM messages m JOIN sources s ON s.id=m.source_id "
                 "WHERE s.active=1 AND m.analyzed IS NULL AND m.tries<3 AND m.ts>? GROUP BY s.id", (since,))
                 if s["n"] >= 40 or s["oldest"] <= db.now() - config.ANALYZE_WAIT_H * 3600]
             good = [r for r in await asyncio.gather(*(one(s) for s in todo)) if r]
@@ -232,7 +232,7 @@ async def analyze_chunk(src, since, max_msgs=120, max_chars=45000):
     known = CORE_TAGS[src["project"]] + [t["tag"] for t in db.rows("SELECT tag,COUNT(*) n FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind='tag' "
                                        "AND i.project=? GROUP BY tag HAVING n>=3 ORDER BY n DESC LIMIT 40", (src["project"],)) if t["tag"] not in CORE_TAGS[src["project"]]]
     base = stats.baselines().get(src["id"])
-    data = {"chat": src["title"], "type": src["kind"], "usual_views": base, "known_tags": known, "context_already_processed": ctx, "repeated_under_every_post": sorted(foot)[:12],
+    data = {"chat": src["title"], "type": src.get("platform") or src["kind"], "usual_views": base, "known_tags": known, "context_already_processed": ctx, "repeated_under_every_post": sorted(foot)[:12],
             "messages": [{k: v for k, v in {"ref": f"m{m['id']}", "comment_on": m["parent_id"] and f"m{m['parent_id']}",
                                            "time": datetime.fromtimestamp(m["ts"], timezone.utc).strftime("%m-%d %H:%M"), "views": m["views"],
                                            "reactions": m["reactions"], "text": m["text"]}.items() if v} for m in msgs]}

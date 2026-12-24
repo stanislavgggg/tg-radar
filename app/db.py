@@ -71,6 +71,20 @@ CREATE TRIGGER m_tr AFTER UPDATE OF text ON messages BEGIN DELETE FROM translati
 ALTER TABLE insights ADD COLUMN dup_of INTEGER REFERENCES insights(id) ON DELETE SET NULL;
 CREATE INDEX insights_dup ON insights(dup_of);
 UPDATE messages SET label='signal' WHERE label='ads' AND id IN(SELECT message_id FROM insight_sources);
+""", """
+CREATE TABLE sources_v5(id INTEGER PRIMARY KEY, handle TEXT COLLATE NOCASE, tg_id INTEGER UNIQUE,
+  account_id INTEGER REFERENCES tg_accounts(id) ON DELETE SET NULL, title TEXT DEFAULT '',
+  project TEXT NOT NULL CHECK(project IN('market','betting')), kind TEXT NOT NULL CHECK(kind IN('channel','group')),
+  active INTEGER DEFAULT 1, members INTEGER, last_ok INTEGER, last_error TEXT, fails INTEGER DEFAULT 0, created INTEGER,
+  last_try INTEGER, platform TEXT NOT NULL DEFAULT 'telegram' CHECK(platform IN('telegram','rss','youtube','reddit','x','threads')),
+  feed_url TEXT DEFAULT '', CHECK(handle IS NOT NULL OR tg_id IS NOT NULL));
+INSERT INTO sources_v5(id,handle,tg_id,account_id,title,project,kind,active,members,last_ok,last_error,fails,created,last_try,platform,feed_url)
+  SELECT id,handle,tg_id,account_id,title,project,kind,active,members,last_ok,last_error,fails,created,last_try,'telegram','' FROM sources;
+DROP TABLE sources;
+ALTER TABLE sources_v5 RENAME TO sources;
+CREATE UNIQUE INDEX sources_platform_handle ON sources(platform, handle COLLATE NOCASE) WHERE handle IS NOT NULL;
+ALTER TABLE messages ADD COLUMN url TEXT DEFAULT '';
+ALTER TABLE messages ADD COLUMN ext_id TEXT DEFAULT '';
 """]
 
 
@@ -93,10 +107,13 @@ def init():
     os.makedirs(os.path.dirname(os.path.abspath(config.DB_PATH)), exist_ok=True)
     with conn() as c:
         c.execute("PRAGMA journal_mode=WAL")
+        # Table rebuilds need foreign keys off; SQLite ignores the pragma inside a transaction.
+        c.execute("PRAGMA foreign_keys=OFF")
         v = c.execute("PRAGMA user_version").fetchone()[0]
         for n, sql in enumerate(MIGRATIONS[v:], v + 1):
             c.executescript(f"BEGIN;{sql}PRAGMA user_version={n};COMMIT;")
         c.commit()
+        c.execute("PRAGMA foreign_keys=ON")
         c.execute("UPDATE drafts SET status='failed', note='Interrupted while sending. Check the channel before retrying.' WHERE status='sending'")
         c.execute("UPDATE jobs SET finished=?, ok=0, detail='Interrupted by a restart' WHERE finished IS NULL", (now(),))
 
@@ -149,9 +166,10 @@ def save_messages(source_id, items, parent_id=None, is_comment=0):
         for p in items:
             cur = c.execute(
                 "INSERT OR IGNORE INTO messages(source_id,parent_id,is_comment,msg_id,ts,text,media,views,reactions,replies,fwd_from,"
-                "mentions,first_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "mentions,first_seen,url,ext_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (source_id, parent_id, is_comment, p["msg_id"], p["ts"], p["text"], p.get("media", ""), p.get("views", 0),
-                 p.get("reactions", 0), p.get("replies", 0), p.get("fwd_from", ""), ",".join(p.get("mentions", [])), now()))
+                 p.get("reactions", 0), p.get("replies", 0), p.get("fwd_from", ""), ",".join(p.get("mentions", [])), now(),
+                 p.get("url", ""), p.get("ext_id", "")))
             if cur.rowcount:
                 new += 1
                 continue
@@ -159,6 +177,8 @@ def save_messages(source_id, items, parent_id=None, is_comment=0):
             c.execute("UPDATE messages SET views=MAX(views,?), reactions=?, replies=MAX(replies,?) WHERE source_id=? AND is_comment=? AND msg_id=?",
                       (p.get("views", 0), p.get("reactions", 0), p.get("replies", 0), *key))
             c.execute("UPDATE messages SET text=? WHERE source_id=? AND is_comment=? AND msg_id=? AND text<>?", (p["text"], *key, p["text"]))
+            if p.get("url"):
+                c.execute("UPDATE messages SET url=? WHERE source_id=? AND is_comment=? AND msg_id=? AND (url IS NULL OR url='')", (p["url"], *key))
     return new
 
 

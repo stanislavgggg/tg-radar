@@ -48,3 +48,10 @@ REPORT_CHAT_ID = s("REPORT_CHAT_ID")
 ALERT_CHAT_ID = s("ALERT_CHAT_ID")
 DIGEST_HOUR = i("DIGEST_HOUR", 8)
 WEEKLY_WEEKDAY = i("WEEKLY_WEEKDAY", 0)
+
+# Optional. External sources work without these; X and Threads use them when public pages are blocked.
+X_AUTH_TOKEN = s("X_AUTH_TOKEN")
+X_CT0 = s("X_CT0")
+X_COOKIE = s("X_COOKIE")
+X_RSS_BRIDGE = s("X_RSS_BRIDGE").rstrip("/")
+THREADS_RSS_BRIDGE = s("THREADS_RSS_BRIDGE").rstrip("/")

@@ -1,7 +1,8 @@
 # TG Radar
 
-Reads Telegram channels and chats, finds what is useful for the marketing team, and turns betting channels' posts into
-original posts for our own channels. Two separate spaces: **iGaming and marketing**, and **Betting**.
+Reads Telegram channels and chats, plus public RSS/Atom feeds, YouTube channels, subreddits, X accounts and Threads
+profiles, finds what is useful for the marketing team, and turns betting channels' posts into original posts for our own
+channels. Two separate spaces: **iGaming and marketing**, and **Betting**.
 
 | Page | What it answers |
 |---|---|
@@ -21,7 +22,7 @@ original posts for our own channels. Two separate spaces: **iGaming and marketin
 
 1. Push this folder to a private repo and create a service from it.
 2. Attach a **volume mounted at `/data`**. The database, sessions and backups live there.
-3. Set `SECRET_KEY`, `ADMIN_LOGIN`, `ADMIN_PASSWORD`, `ANTHROPIC_API_KEY`. The rest is in `.env.example`.
+3. Set `SECRET_KEY`, `ADMIN_LOGIN`, `ADMIN_PASSWORD`, `ANTHROPIC_API_KEY`. Optional X/Threads values are listed under Sources.
 4. Open the public domain, sign in, go to **Settings → System → Check connections**. It makes real calls to Telegram,
    Claude and the bot, and names whatever is wrong.
 5. Create logins for the team in **Settings → People**.
@@ -36,6 +37,21 @@ need an account: **Settings → Telegram accounts**, enter the phone and the cod
 already be a member of private ones. The service never joins, writes, reacts or marks as read; private conversations are
 not listed; authors of comments are not stored. Sessions are encrypted. When Telegram asks an account to slow down, the
 service rests it.
+
+External sources need no paid API keys. Add them on **Sources** by picking the type:
+
+| Type | What to paste |
+|---|---|
+| RSS / Atom | Any feed URL, including Substack, blogs and custom RSS bridges |
+| YouTube | `@handle`, a channel URL, or a `UC...` id. Handles are resolved to the channel Atom feed |
+| Reddit | `r/subreddit`, `subreddit`, or a subreddit URL. Public `.json` is tried first, then `.rss` |
+| Threads | `@handle` or `threads.net/@handle`. Public profile first; optional RSS bridge in Settings |
+| X | `@handle` or `x.com/handle`. Optional cookies (`auth_token` + `ct0`, or a Cookie header) and/or an RSS/Nitter bridge |
+
+X cookies and bridge URLs live in **Settings → External sources**, or in `X_AUTH_TOKEN`, `X_CT0`, `X_COOKIE`,
+`X_RSS_BRIDGE` and `THREADS_RSS_BRIDGE`. Secrets are encrypted with `SECRET_KEY` and are not shown again. If X or Threads
+cannot be read, that source records the error and the rest of the collection run continues. "Open message" goes to the
+original article, video, thread or post.
 
 ## Hundreds of channels
 

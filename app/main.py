@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, analyze, config, db, jobs, repost, security, stats, telegram, vet
+from . import __version__, analyze, config, db, external, jobs, repost, security, stats, telegram, vet
 from .parser import clean_handle
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -276,23 +276,38 @@ class SourcesIn(BaseModel):
     handles: str = Field(max_length=5000)
     project: Project
     kind: Literal["channel", "group"] = "channel"
+    platform: Literal["telegram", "rss", "youtube", "reddit", "x", "threads"] = "telegram"
+    feed_url: str = Field("", max_length=500)
 
 
 @app.post("/api/sources")
 async def add_sources(b: SourcesIn, u=Depends(editor)):
     added, known, bad = [], [], []
-    for raw in b.handles.replace(",", " ").split():
+    feed = (b.feed_url or "").strip()
+    if feed:
         try:
-            h = clean_handle(raw)
-            if h.lstrip("-").isdigit():
-                raise ValueError
-        except ValueError:
+            external.check_url(feed)
+        except external.FetchError:
+            raise HTTPException(422, "The bridge URL must be a public http or https address")
+    parts = external.split_inputs(b.platform, b.handles) if b.platform != "telegram" else b.handles.replace(",", " ").split()
+    for raw in parts:
+        try:
+            if b.platform == "telegram":
+                h = clean_handle(raw)
+                if h.lstrip("-").isdigit():
+                    raise ValueError
+                kind, title = b.kind, h
+            else:
+                h = external.clean_input(b.platform, raw)
+                kind, title = "channel", h
+        except (ValueError, external.FetchError):
             bad.append(raw)
             continue
-        i = db.run("INSERT OR IGNORE INTO sources(handle,title,project,kind,created) VALUES(?,?,?,?,?)", (h, h, b.project, b.kind, db.now()))
+        i = db.run("INSERT OR IGNORE INTO sources(handle,title,project,kind,platform,feed_url,created) VALUES(?,?,?,?,?,?,?)",
+                   (h, title, b.project, kind, b.platform, feed if b.platform != "telegram" else "", db.now()))
         (added if i else known).append(i or h)
     if added:
-        db.audit(u["login"], "add sources", b.handles)
+        db.audit(u["login"], "add sources", f"{b.platform}: {b.handles}")
         jobs.start(jobs.job("first read", lambda: jobs.do_collect(set(added))))
     return {"added": len(added), "known": known, "bad": bad}
 
@@ -462,7 +477,7 @@ def routes():
 
 @app.post("/api/routes")
 async def add_route(b: RouteIn, u=Depends(editor)):
-    if not db.one("SELECT 1 FROM sources WHERE id=? AND project='betting' AND kind='channel'", (b.source_id,)):
+    if not db.one("SELECT 1 FROM sources WHERE id=? AND project='betting' AND kind='channel' AND COALESCE(platform,'telegram')='telegram'", (b.source_id,)):
         raise HTTPException(422, "Pick a channel from the Betting space")
     if b.mode == "auto" and u["role"] != "admin":
         raise HTTPException(403, "Only an admin can make a route automatic")
@@ -504,10 +519,10 @@ def del_route(rid: int, u=Depends(editor)):
 
 @app.get("/api/drafts", dependencies=V)
 def drafts(status: str = "pending"):
-    out = db.rows("SELECT d.*,r.target,r.lang,r.footer,r.mode,m.text source_text,m.msg_id,m.ts post_ts,s.title source,s.handle,s.tg_id FROM drafts d JOIN routes r ON "
+    out = db.rows("SELECT d.*,r.target,r.lang,r.footer,r.mode,m.text source_text,m.msg_id,m.ts post_ts,m.url,s.title source,s.handle,s.tg_id,s.platform FROM drafts d JOIN routes r ON "
                   "r.id=d.route_id JOIN messages m ON m.id=d.message_id JOIN sources s ON s.id=m.source_id WHERE d.status=? ORDER BY d.id DESC LIMIT 100", (status,))
     for d in out:
-        d["url"] = stats.msg_url(d["handle"], d["tg_id"], d["msg_id"])
+        d["url"] = stats.msg_url(d["handle"], d["tg_id"], d["msg_id"], url=d.get("url") or "", platform=d.get("platform") or "telegram")
     return out
 
 
@@ -624,6 +639,33 @@ def patch_user(uid: int, b: UserPatch, u=Depends(admin)):
         db.run("DELETE FROM sessions WHERE user_id=?", (uid,))
     db.audit(u["login"], "change user", f"{uid} {[k for k, v in b.model_dump().items() if v is not None]}")
     return {"ok": True}
+
+
+@app.get("/api/external", dependencies=V)
+def external_settings():
+    return external.public_settings()
+
+
+class ExternalIn(BaseModel):
+    x_auth_token: str = Field("", max_length=400)
+    x_ct0: str = Field("", max_length=400)
+    x_cookie: str = Field("", max_length=8000)
+    x_rss_bridge: Optional[str] = Field(None, max_length=400)
+    threads_rss_bridge: Optional[str] = Field(None, max_length=400)
+    clear_x: bool = False
+
+
+@app.put("/api/external")
+def save_external(b: ExternalIn, u=Depends(admin)):
+    for url in (b.x_rss_bridge, b.threads_rss_bridge):
+        if url:
+            try:
+                external.check_url(url.replace("{handle}", "example"))
+            except external.FetchError:
+                raise HTTPException(422, "Bridge URLs must be public http or https addresses")
+    out = external.save_settings(b.x_auth_token, b.x_ct0, b.x_cookie, b.x_rss_bridge, b.threads_rss_bridge, b.clear_x)
+    db.audit(u["login"], "change external source settings", "x cookies updated" if (b.x_auth_token or b.x_ct0 or b.x_cookie or b.clear_x) else "bridges updated")
+    return out
 
 
 @app.get("/api/system", dependencies=A)
