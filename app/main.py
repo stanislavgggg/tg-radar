@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, analyze, config, db, external, jobs, repost, security, stats, telegram, vet
+from . import __version__, analyze, config, db, external, jobs, repost, security, signals, stats, telegram, vet
 from .parser import clean_handle
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -174,6 +174,7 @@ def digest_row(r):
 def today(project: Project):
     return {"stats": stats.today(project), "top": stats.insights(project, 1, min_use=3, sort="use", limit=8),
             "topics": [t for t in stats.trends(project) if t["week"]][:12], "weeks": stats.history_weeks(project),
+            "signals": signals.aggregate(project, "24h")["signals"][:5],
             "days": db.rows("SELECT id,day FROM digests WHERE project=? AND kind='daily' ORDER BY day DESC LIMIT 60", (project,)),
             "digest": digest_row(db.one("SELECT * FROM digests WHERE project=? AND kind='daily' ORDER BY day DESC LIMIT 1", (project,)))}
 
@@ -218,6 +219,14 @@ def fav(iid: int):
 @app.get("/api/trends", dependencies=V)
 def trends(project: Project):
     return {"tags": stats.trends(project), "geos": stats.trends(project, "geo", limit=30), "weeks": stats.history_weeks(project)}
+
+
+@app.get("/api/signals", dependencies=V)
+def signal_map(project: Project, period: Literal["24h", "7d", "30d"] = "7d", sector: str = ""):
+    try:
+        return signals.aggregate(project, period, sector)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
 
 
 @app.get("/api/posts", dependencies=V)
