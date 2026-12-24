@@ -1,101 +1,53 @@
 """Cross-source story signals. Counts independent sources, no extra AI on page load."""
+import hashlib
 import re
 from collections import Counter, defaultdict
 
 from . import analyze, clean, db, stats
 
 DAY = 86400
-PERIODS = {"24h": 1, "7d": 7, "30d": 30}
+PERIODS = {"24h": 1, "7d": 7, "30d": 30, "all": None}
 PLATFORMS = ("telegram", "rss", "youtube", "reddit", "x", "threads")
-
-# Top-level groups the bubble map colours. Tags win over the AI category when they are specific.
-SECTORS = {
-    "market": (
-        ("regulation", "Regulation"),
-        ("payments", "Payments"),
-        ("traffic_ads", "Traffic/Ads"),
-        ("esports_betting", "Esports/Betting"),
-        ("influencers", "Influencers/Arrests"),
-        ("ai_tech", "AI/Tech"),
-        ("creatives", "Creatives"),
-        ("offers", "Offers"),
-        ("telegram", "Telegram"),
-        ("market_news", "Market news"),
-        ("other", "Other"),
-    ),
-    "betting": (
-        ("sports_events", "Sports events"),
-        ("esports_betting", "Esports/Betting"),
-        ("bookmaker_news", "Bookmaker news"),
-        ("risk_scam", "Risks and scams"),
-        ("formats", "Post formats"),
-        ("bonuses", "Bonuses"),
-        ("engagement", "Engagement"),
-        ("other", "Other"),
-    ),
-}
-
-TAG_SECTOR = {
-    "licensing": "regulation", "ad-restrictions": "regulation", "affiliate-compliance": "regulation",
-    "illegal-market": "regulation", "site-blocking": "regulation", "taxes": "regulation",
-    "payments": "payments", "payout-delays": "payments", "virtual-cards": "payments",
-    "meta-ads": "traffic_ads", "google-ads": "traffic_ads", "tiktok-ads": "traffic_ads",
-    "telegram-ads": "traffic_ads", "push-native": "traffic_ads", "in-app-traffic": "traffic_ads",
-    "organic-traffic": "traffic_ads", "account-bans": "traffic_ads", "agency-accounts": "traffic_ads",
-    "traffic-quality": "traffic_ads", "fraud": "traffic_ads",
-    "esports": "esports_betting", "sports-events": "esports_betting", "prediction-markets": "esports_betting",
-    "champions-league": "esports_betting", "la-liga": "esports_betting", "premier-league": "esports_betting",
-    "nba": "esports_betting", "tennis": "esports_betting", "ufc": "esports_betting", "world-cup": "esports_betting",
-    "influencers": "influencers", "streamers": "influencers",
-    "ai-tools": "ai_tech", "bots": "ai_tech", "mini-apps": "ai_tech", "tracking": "ai_tech",
-    "creatives": "creatives", "ugc-creatives": "creatives", "landing-pages": "creatives",
-    "quiz-funnels": "creatives", "pwa-apps": "creatives",
-    "cpa-deals": "offers", "revshare": "offers", "offer-terms": "offers", "partner-disputes": "offers",
-    "affiliate-programs": "offers", "bonuses": "bonuses",
-    "telegram-channels": "telegram", "seo": "other", "email-sms": "other",
-    "free-picks": "formats", "vip-group": "formats", "results-proof": "formats", "video-posts": "formats",
-    "stats-graphics": "formats", "stickers-memes": "formats", "posting-time": "formats",
-    "polls": "engagement", "giveaways": "engagement", "community-chat": "engagement",
-    "odds-boost": "bonuses", "live-betting": "formats", "accumulators": "formats", "match-previews": "formats",
-    "bookmaker-promo": "bookmaker_news", "cross-promo": "offers", "tipster-brand": "formats",
-    "bankroll-advice": "formats", "scam-warning": "risk_scam",
-}
-
-CAT_SECTOR = {
-    "regulation": "regulation", "payments": "payments", "traffic_source": "traffic_ads",
-    "platform_policy": "traffic_ads", "creative_funnel": "creatives", "offer_affiliate": "offers",
-    "telegram_growth": "telegram", "product_tool": "ai_tech", "seo_content": "other",
-    "retention_crm": "other", "case_study": "other", "market_news": "market_news", "other": "other",
-    "sports_event": "sports_events", "bookmaker_news": "bookmaker_news", "risk_scam": "risk_scam",
-    "post_format": "formats", "tipster_method": "formats", "engagement": "engagement",
-    "bonus_mechanic": "bonuses", "funnel_vip": "bonuses",
-}
-
-TITLE_HINTS = (
-    (re.compile(r"arrest|задерж|блогер|influencer|streamer|стример", re.I), "influencers"),
-    (re.compile(r"counter[- ]?strike|\bcs2\b|\bcs:?go\b|esport|киберспорт", re.I), "esports_betting"),
-    (re.compile(r"regulat|лиценз|закон|запрет|spa\b|gambling commission", re.I), "regulation"),
-    (re.compile(r"payout|платеж|платёж|virtual card|выплат", re.I), "payments"),
+TOP_TOPICS = 12
+KIND_ORDER = {"tag": 0, "term": 1, "category": 2, "geo": 3, "other": 4}
+FILLER = frozenset({
+    "", "other", "news", "data", "case", "experience", "opinion", "rumour", "rumor",
+    "untitled", "n/a", "none", "misc", "general", "update", "updates", "topic", "topics",
+})
+PALETTE = (
+    "#c45c26", "#1f7a4d", "#1b69a6", "#6b4c9a", "#b23a2e", "#0f7c8a",
+    "#a15c07", "#3d6b2f", "#2a7ab0", "#8a3d62", "#3f6d8c", "#5c6b2f",
 )
+OTHER_COLOR = "#6a7b86"
 
 
-def sector_ids(project):
-    return [s[0] for s in SECTORS.get(project, SECTORS["market"])]
+def norm_label(raw):
+    return " ".join(str(raw or "").replace("_", " ").replace("-", " ").split()).strip()
 
 
-def sector_of(project, category, tags, title=""):
-    known = set(sector_ids(project))
-    votes = Counter(s for tag in tags if (s := TAG_SECTOR.get(tag)) in known)
-    if votes:
-        top = votes.most_common()
-        tied = [s for s, n in top if n == top[0][1]]
-        cat = CAT_SECTOR.get(category or "other")
-        return cat if cat in tied else tied[0]
-    for rx, s in TITLE_HINTS:
-        if s in known and rx.search(title or ""):
-            return s
-    s = CAT_SECTOR.get(category or "other", "other")
-    return s if s in known else "other"
+def topic_key(raw):
+    key = norm_label(raw).lower()
+    if key in FILLER or len(key) < 2:
+        return ""
+    return key
+
+
+def topic_id(key):
+    slug = re.sub(r"[^a-z0-9]+", "-", (key or "").lower()).strip("-")
+    return slug or "other"
+
+
+def display_label(key, kind="tag"):
+    if kind == "geo" and len(key) == 2:
+        return key.upper()
+    return key
+
+
+def color_for(tid):
+    if not tid or tid == "other":
+        return OTHER_COLOR
+    digest = hashlib.md5(tid.encode()).digest()
+    return PALETTE[digest[0] % len(PALETTE)]
 
 
 def _root(iid, dup):
@@ -143,13 +95,54 @@ def related(a, b):
     return False
 
 
-def _load(project, days):
-    since = db.now() - days * DAY
+def earliest_ts(project):
+    return db.val("SELECT MIN(i.ts) FROM insights i WHERE i.project=? AND " + stats.not_skipped(project), (project,))
+
+
+def resolve_window(project, period="7d", offset=0, start=None, end=None):
+    now = db.now()
+    first = earliest_ts(project)
+    offset = int(offset or 0)
+    if start is not None or end is not None:
+        if start is None or end is None:
+            raise ValueError("start and end must be given together")
+        start_ts, end_ts = int(start), int(end)
+        if start_ts >= end_ts:
+            raise ValueError("start must be before end")
+        period = "custom"
+        offset = 0
+        days = max(1, round((end_ts - start_ts) / DAY))
+    elif period == "all":
+        start_ts = (first - 1) if first else now
+        end_ts = now
+        offset = 0
+        days = None
+    else:
+        days = PERIODS.get(period)
+        if not days:
+            raise ValueError("period must be 24h, 7d, 30d or all")
+        if offset < 0:
+            raise ValueError("offset must be 0 or more")
+        span = days * DAY
+        end_ts = now - offset * span
+        start_ts = end_ts - span
+    has_older = bool(first and db.val(
+        "SELECT 1 FROM insights i WHERE i.project=? AND i.ts<=? AND " + stats.not_skipped(project) + " LIMIT 1",
+        (project, start_ts)))
+    has_newer = end_ts < now
+    return {
+        "period": period, "offset": offset, "days": days,
+        "start_ts": start_ts, "end_ts": end_ts,
+        "has_older": has_older, "has_newer": has_newer, "earliest_ts": first,
+    }
+
+
+def _load(project, start_ts, end_ts):
     rows = db.rows(
         "SELECT i.id,i.source_id,i.ts,i.title,i.summary,i.details,i.category,i.evidence,i.usefulness,i.dup_of,"
         "s.title source,s.handle,s.tg_id,s.platform FROM insights i JOIN sources s ON s.id=i.source_id "
-        "WHERE i.project=? AND i.ts>? AND " + stats.not_skipped(project) + " ORDER BY i.ts DESC",
-        (project, since))
+        "WHERE i.project=? AND i.ts>? AND i.ts<=? AND " + stats.not_skipped(project) + " ORDER BY i.ts DESC",
+        (project, start_ts, end_ts))
     if not rows:
         return []
     ids = ",".join(str(r["id"]) for r in rows)
@@ -234,7 +227,29 @@ def _item(m):
     }
 
 
-def _signal(project, members):
+def _insight_labels(m):
+    """Topic labels from stored metadata only: tags, category, GEO, then title terms."""
+    out, seen = [], set()
+
+    def add(raw, kind):
+        key = topic_key(raw)
+        if not key or key in seen:
+            return
+        seen.add(key)
+        out.append({"key": key, "id": topic_id(key), "label": display_label(key, kind), "kind": kind})
+
+    for tag in m.get("tags") or []:
+        add(tag, "tag")
+    add(m.get("category"), "category")
+    for geo in m.get("geos") or []:
+        add(geo, "geo")
+    if not any(x["kind"] == "tag" for x in out):
+        for word in sorted(clean.keywords(m.get("title") or ""), key=len, reverse=True)[:3]:
+            add(word, "term")
+    return out
+
+
+def _signal(members):
     sources = {}
     for m in members:
         prev = sources.get(m["source_id"])
@@ -242,12 +257,30 @@ def _signal(project, members):
             sources[m["source_id"]] = m
     plat = Counter(s["platform"] for s in sources.values())
     items = [_item(m) for m in sorted(members, key=lambda x: (-(x["usefulness"] or 0), -x["ts"]))]
-    sector = Counter(sector_of(project, m["category"], m["tags"], m["title"]) for m in members).most_common(1)[0][0]
+    labels = []
+    seen = set()
+    votes = Counter()
+    kinds = {}
+    displays = {}
+    for m in members:
+        for lab in _insight_labels(m):
+            votes[lab["key"]] += 1
+            kinds.setdefault(lab["key"], lab["kind"])
+            displays.setdefault(lab["key"], lab["label"])
+            if lab["key"] not in seen:
+                seen.add(lab["key"])
+                labels.append(lab)
+    ranked = sorted(votes, key=lambda k: (KIND_ORDER.get(kinds[k], 9), -votes[k], k))
+    primary = ranked[0] if ranked else "other"
     lead = max(members, key=lambda x: ((x["usefulness"] or 0), x["ts"]))
+    tid = topic_id(primary)
     return {
         "id": str(min(m["id"] for m in members)),
         "title": _title(members),
-        "sector": sector,
+        "topic": tid,
+        "topic_label": displays.get(primary, "Other") if primary != "other" else "Other",
+        "topic_keys": [topic_id(k) for k in ranked],
+        "topic_meta": [{"id": topic_id(k), "kind": kinds[k], "label": displays[k]} for k in ranked],
         "unique_sources_count": len(sources),
         "platforms": {p: plat[p] for p in PLATFORMS if plat[p]},
         "cross_platform": len(plat) >= 2,
@@ -261,41 +294,145 @@ def _signal(project, members):
         "sources": [{"source_id": s["source_id"], "source": s["source"], "platform": s["platform"]}
                     for s in sorted(sources.values(), key=lambda x: x["source"])],
         "items": items[:40],
+        "color": color_for(tid),
     }
 
 
-def aggregate(project, period="7d", sector=""):
-    days = PERIODS.get(period)
-    if not days:
-        raise ValueError("period must be 24h, 7d or 30d")
-    if sector and sector not in sector_ids(project):
-        raise ValueError("Unknown sector")
-    items = _load(project, days)
-    all_signals = [_signal(project, c) for c in _clusters(items)]
-    all_signals.sort(key=lambda s: (s["unique_sources_count"], s["cross_platform"], s["items_count"], s["usefulness"], s["ts"]), reverse=True)
-    signals = [s for s in all_signals if not sector or s["sector"] == sector]
-    by = defaultdict(lambda: {"unique_sources": set(), "signals": 0, "items": 0, "cross": 0})
-    for s in all_signals:
-        b = by[s["sector"]]
-        b["signals"] += 1
-        b["items"] += s["items_count"]
-        b["cross"] += int(s["cross_platform"])
-        for src in s["sources"]:
-            b["unique_sources"].add(src["source_id"])
-    labels = dict(SECTORS[project])
-    sectors = []
-    for sid, label in SECTORS[project]:
-        b = by.get(sid)
-        if not b:
+def _near_duplicate(a, b):
+    if a["id"] == b["id"]:
+        return True
+    ka, kb = a["key"], b["key"]
+    if ka.replace(" ", "") == kb.replace(" ", ""):
+        return True
+    ta, tb = set(ka.split()), set(kb.split())
+    if not (ta and tb):
+        return False
+    # Same wording with one extra token, e.g. "payout delay" vs "payout delays".
+    if (ta <= tb or tb <= ta) and abs(len(ta) - len(tb)) <= 1 and min(len(x) for x in ta | tb) >= 4:
+        return True
+    return False
+
+
+def _merge_topics(rows):
+    rows = sorted(rows, key=lambda r: (r["unique_sources_count"], r["signals_count"], r["label"]), reverse=True)
+    kept = []
+    for row in rows:
+        host = next((k for k in kept if _near_duplicate(k, row)), None)
+        if not host:
+            kept.append(row)
             continue
-        sectors.append({
-            "id": sid, "label": label, "unique_sources_count": len(b["unique_sources"]),
-            "signals_count": b["signals"], "items_count": b["items"], "cross_platform_count": b["cross"],
+        host["signal_ids"] |= row["signal_ids"]
+        host["unique_sources"] |= row["unique_sources"]
+        host["unique_sources_count"] = len(host["unique_sources"])
+        host["signals_count"] = len(host["signal_ids"])
+        host["items_count"] += row["items_count"]
+        for p, n in row["platforms"].items():
+            host["platforms"][p] = host["platforms"].get(p, 0) + n
+        host["cross_platform"] = "telegram" in host["platforms"] and any(p != "telegram" for p in host["platforms"])
+        host["cross_platform_count"] += row["cross_platform_count"]
+    return kept
+
+
+def _topics_from_signals(all_signals):
+    by = {}
+    for s in all_signals:
+        meta = s.get("topic_meta") or [{"id": "other", "kind": "other", "label": "Other"}]
+        for item in meta:
+            tid = item["id"]
+            row = by.get(tid)
+            if not row:
+                row = by[tid] = {
+                    "id": tid, "key": item["label"].lower(), "label": item["label"] if tid != "other" else "Other",
+                    "kind": item["kind"],
+                    "unique_sources": set(), "signal_ids": set(), "signals_count": 0, "items_count": 0,
+                    "cross_platform_count": 0, "platforms": {}, "cross_platform": False,
+                }
+            if s["id"] in row["signal_ids"]:
+                continue
+            row["signal_ids"].add(s["id"])
+            row["signals_count"] += 1
+            row["items_count"] += s["items_count"]
+            row["cross_platform_count"] += int(s["cross_platform"])
+            for src in s["sources"]:
+                row["unique_sources"].add(src["source_id"])
+                p = src["platform"]
+                row["platforms"][p] = row["platforms"].get(p, 0) + 1
+            row["unique_sources_count"] = len(row["unique_sources"])
+            row["cross_platform"] = "telegram" in row["platforms"] and any(p != "telegram" for p in row["platforms"])
+    merged = _merge_topics(list(by.values()))
+    merged.sort(key=lambda r: (KIND_ORDER.get(r.get("kind"), 9), -r["unique_sources_count"], -r["signals_count"], r["label"]))
+    tags = [r for r in merged if r.get("kind") in ("tag", "term")]
+    fallback = [r for r in merged if r.get("kind") not in ("tag", "term")]
+    top = tags[:TOP_TOPICS]
+    if len(top) < 8:
+        top += fallback[: 8 - len(top)]
+    rest = tags[len([r for r in top if r.get("kind") in ("tag", "term")]):]
+    topics = []
+    for row in top:
+        topics.append({
+            "id": row["id"], "label": row["label"], "color": color_for(row["id"]),
+            "unique_sources_count": row["unique_sources_count"], "signals_count": row["signals_count"],
+            "items_count": row["items_count"], "cross_platform_count": row["cross_platform_count"],
+            "platforms": {p: row["platforms"][p] for p in PLATFORMS if row["platforms"].get(p)},
+            "cross_platform": row["cross_platform"],
         })
-    sectors.sort(key=lambda s: (s["unique_sources_count"], s["signals_count"]), reverse=True)
+    if rest:
+        sources, plats, signals_n, items_n, cross_n = set(), Counter(), 0, 0, 0
+        leftover_ids = set()
+        for row in rest:
+            leftover_ids |= row["signal_ids"]
+            sources |= row["unique_sources"]
+            signals_n += row["signals_count"]
+            items_n += row["items_count"]
+            cross_n += row["cross_platform_count"]
+            plats.update(row["platforms"])
+        topics.append({
+            "id": "other", "label": "Other", "color": OTHER_COLOR,
+            "unique_sources_count": len(sources), "signals_count": len(leftover_ids) or signals_n,
+            "items_count": items_n, "cross_platform_count": cross_n,
+            "platforms": {p: plats[p] for p in PLATFORMS if plats[p]},
+            "cross_platform": "telegram" in plats and any(p != "telegram" for p in plats),
+        })
+        top_ids = {t["id"] for t in topics if t["id"] != "other"}
+        for s in all_signals:
+            if s["topic"] not in top_ids:
+                s["topic"] = "other"
+                s["topic_label"] = "Other"
+                s["color"] = OTHER_COLOR
+    else:
+        top_ids = {t["id"] for t in topics}
+        for s in all_signals:
+            if s["topic"] not in top_ids and s["topic_keys"]:
+                match = next((k for k in s["topic_keys"] if k in top_ids), None)
+                if match:
+                    lab = next(t for t in topics if t["id"] == match)
+                    s["topic"], s["topic_label"], s["color"] = lab["id"], lab["label"], lab["color"]
+    # Prefer the stored display label from the signal that owns the topic.
+    labels = {s["topic"]: s["topic_label"] for s in all_signals if s["topic"] != "other"}
+    for t in topics:
+        if t["id"] in labels:
+            t["label"] = labels[t["id"]]
+        t["color"] = color_for(t["id"])
+    return topics
+
+
+def aggregate(project, period="7d", topic="", offset=0, start=None, end=None):
+    window = resolve_window(project, period, offset, start, end)
+    items = _load(project, window["start_ts"], window["end_ts"])
+    all_signals = [_signal(c) for c in _clusters(items)]
+    all_signals.sort(key=lambda s: (s["unique_sources_count"], s["cross_platform"], s["items_count"], s["usefulness"], s["ts"]), reverse=True)
+    topics = _topics_from_signals(all_signals)
+    topic = (topic or "").strip().lower()
+    if topic:
+        signals = [s for s in all_signals if s["topic"] == topic or topic in s["topic_keys"]]
+    else:
+        signals = all_signals
     return {
-        "period": period, "days": days, "project": project, "sector": sector or None,
-        "sectors": sectors, "signals": signals[:80],
+        "period": window["period"], "days": window["days"], "offset": window["offset"], "project": project,
+        "topic": topic or None, "topics": topics, "signals": signals[:80],
         "empty": not signals,
+        "start_ts": window["start_ts"], "end_ts": window["end_ts"],
+        "has_older": window["has_older"], "has_newer": window["has_newer"],
+        "earliest_ts": window["earliest_ts"],
         "categories": analyze.CATEGORIES[project],
     }

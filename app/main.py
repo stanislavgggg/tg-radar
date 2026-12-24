@@ -3,6 +3,8 @@ import json
 import logging
 import os
 import re
+import tempfile
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional
@@ -11,6 +13,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from . import __version__, analyze, config, db, external, jobs, repost, security, signals, stats, telegram, vet
 from .parser import clean_handle
@@ -97,7 +100,8 @@ V, E, A = [Depends(viewer)], [Depends(editor)], [Depends(admin)]
 @app.get("/health")
 def health():
     db.val("SELECT 1")
-    return {"ok": True, "version": __version__}
+    st = db.storage_status()
+    return {"ok": True, "version": __version__, "storage_persistent": st["storage_persistent"], "volume_warning": st["volume_warning"]}
 
 
 @app.get("/")
@@ -139,7 +143,8 @@ def me(u=Depends(viewer)):
             "last_collect": db.val("SELECT MAX(finished) FROM jobs WHERE name='collect' AND ok=1"), "running": list(jobs.running),
             "ai": bool(config.ANTHROPIC_API_KEY), "auto_publish": config.AUTO_PUBLISH, "tz": config.TZ,
             "problem": db.val("SELECT detail FROM jobs j WHERE ok=0 AND name IN('collect','analyze','drafts') AND id=(SELECT MAX(id) FROM jobs WHERE name=j.name "
-                              "AND finished IS NOT NULL) ORDER BY id DESC LIMIT 1")}
+                              "AND finished IS NOT NULL) ORDER BY id DESC LIMIT 1"),
+            **{k: db.storage_status()[k] for k in ("storage_persistent", "volume_warning")}}
 
 
 class Password(BaseModel):
@@ -217,14 +222,17 @@ def fav(iid: int):
 
 
 @app.get("/api/trends", dependencies=V)
-def trends(project: Project):
-    return {"tags": stats.trends(project), "geos": stats.trends(project, "geo", limit=30), "weeks": stats.history_weeks(project)}
+def trends(project: Project, mode: Literal["active", "history"] = "active", weeks: int = 8):
+    span = 0 if weeks <= 0 else min(max(weeks, 1), 26)
+    return {"tags": stats.trends(project, weeks=span, mode=mode), "geos": stats.trends(project, "geo", limit=30, weeks=span, mode=mode),
+            "weeks": stats.history_weeks(project), "mode": mode, "span": span or "all"}
 
 
 @app.get("/api/signals", dependencies=V)
-def signal_map(project: Project, period: Literal["24h", "7d", "30d"] = "7d", sector: str = ""):
+def signal_map(project: Project, period: Literal["24h", "7d", "30d", "all"] = "7d", topic: str = "",
+               offset: int = 0, start: Optional[int] = None, end: Optional[int] = None):
     try:
-        return signals.aggregate(project, period, sector)
+        return signals.aggregate(project, period, topic, offset, start, end)
     except ValueError as e:
         raise HTTPException(422, str(e))
 
@@ -686,6 +694,7 @@ def system():
             "messages": db.val("SELECT COUNT(*) FROM messages"), "waiting": db.val("SELECT COUNT(*) FROM messages m JOIN sources s ON s.id=m.source_id WHERE s.active=1 "
             "AND m.analyzed IS NULL AND m.tries<3 AND m.ts>?", (db.now() - config.ANALYZE_DAYS * 86400,)), "db_mb": round(os.path.getsize(config.DB_PATH) / 1e6, 1),
             "backup": int(b[-1].stat().st_mtime) if b else None,
+            **db.storage_status(),
             "keys": {"ANTHROPIC_API_KEY": bool(config.ANTHROPIC_API_KEY), "TELEGRAM_API_ID": bool(config.TG_API_ID and config.TG_API_HASH),
                      "PUBLISH_BOT_TOKEN": bool(config.BOT_TOKEN), "REPORT_CHAT_ID": bool(config.REPORT_CHAT_ID), "ALERT_CHAT_ID": bool(config.ALERT_CHAT_ID),
                      "AUTO_PUBLISH": config.AUTO_PUBLISH}}
@@ -713,8 +722,9 @@ async def self_check():
         return "@" + (await repost.bot("getMe"))["username"]
 
     async def disk():
-        if config.s("RAILWAY_ENVIRONMENT") and not config.s("RAILWAY_VOLUME_MOUNT_PATH"):
-            raise RuntimeError("No Railway volume is attached: the database will be lost on the next deploy")
+        st = db.storage_status()
+        if not st["storage_persistent"]:
+            raise RuntimeError(st["volume_warning"] or "No Railway volume is attached: the database will be lost on the next deploy")
         return config.DB_PATH
 
     out = []
@@ -725,6 +735,18 @@ async def self_check():
         except Exception as e:
             out.append({"name": name, "ok": False, "detail": str(e)[:300] or type(e).__name__})
     return out
+
+
+@app.get("/api/admin/backup")
+def admin_backup(u=Depends(admin)):
+    fd, path = tempfile.mkstemp(prefix="radar-backup-", suffix=".db")
+    os.close(fd)
+    os.remove(path)
+    db.snapshot(path)
+    db.audit(u["login"], "download backup", os.path.basename(path))
+    name = time.strftime("radar-%Y%m%d.db")
+    return FileResponse(path, filename=name, media_type="application/vnd.sqlite3",
+                        background=BackgroundTask(lambda p=path: os.path.exists(p) and os.remove(p)))
 
 
 @app.post("/api/collect")

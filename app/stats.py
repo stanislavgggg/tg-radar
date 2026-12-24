@@ -116,17 +116,39 @@ def today(project, days=1):
             "ads": db.val("SELECT COUNT(DISTINCT adv_key) FROM ads WHERE project=? AND ts>?", (project, t))}
 
 
-def trends(project, kind="tag", weeks=8, limit=60):
-    now, by = db.now(), defaultdict(lambda: {"w": [0] * weeks, "chats": set()})
+def trends(project, kind="tag", weeks=8, limit=60, mode="active"):
+    now = db.now()
+    if weeks in (0, None, "all"):
+        first = db.val("SELECT MIN(ts) FROM insights WHERE project=?", (project,))
+        weeks = 1 if not first else max(1, int((now - first) / (7 * DAY)) + 1)
+    weeks = max(1, min(int(weeks), 104))
+    by = defaultdict(lambda: {"w": [0] * weeks, "chats": set(), "week_chats": [set() for _ in range(weeks)], "all_chats": set()})
     for r in db.rows("SELECT t.tag,i.ts,i.source_id,i.dup_of FROM insight_tags t JOIN insights i ON i.id=t.insight_id WHERE t.kind=? AND i.project=? AND i.ts>? AND i.ts<=? AND " + not_skipped(project),
                      (kind, project, now - weeks * 7 * DAY, now)):
         k = (now - r["ts"]) // (7 * DAY)
         if k < weeks:
-            by[r["tag"]]["w"][weeks - 1 - k] += r["dup_of"] is None
+            idx = weeks - 1 - k
+            by[r["tag"]]["w"][idx] += r["dup_of"] is None
+            by[r["tag"]]["week_chats"][idx].add(r["source_id"])
+            by[r["tag"]]["all_chats"].add(r["source_id"])
             if k == 0:
                 by[r["tag"]]["chats"].add(r["source_id"])
-    out = [{"tag": t, "week": v["w"][-1], "prev": v["w"][-2], "delta": v["w"][-1] - v["w"][-2], "chats": len(v["chats"]), "weeks": v["w"]}
-           for t, v in by.items() if len(v["chats"]) >= 2 or max(v["w"][-2:]) >= 2]
+
+    def visible(v):
+        if mode == "history":
+            return any(n >= 2 or len(cs) >= 2 for n, cs in zip(v["w"], v["week_chats"])) or len(v["all_chats"]) >= 2
+        return len(v["chats"]) >= 2 or max(v["w"][-2:]) >= 2
+
+    out = []
+    for t, v in by.items():
+        if not visible(v):
+            continue
+        peak_i = max(range(weeks), key=lambda i: (v["w"][i], len(v["week_chats"][i]), i))
+        prev = v["w"][-2] if weeks > 1 else 0
+        out.append({"tag": t, "week": v["w"][-1], "prev": prev, "delta": v["w"][-1] - prev, "chats": len(v["chats"]),
+                    "weeks": v["w"], "peak": v["w"][peak_i], "peak_week": peak_i, "sources": len(v["all_chats"])})
+    if mode == "history":
+        return sorted(out, key=lambda x: (x["peak"], x["sources"], x["week"]), reverse=True)[:limit]
     return sorted(out, key=lambda x: (x["chats"], x["week"]), reverse=True)[:limit]
 
 
