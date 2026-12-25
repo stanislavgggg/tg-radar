@@ -7,10 +7,10 @@ channels. Two separate spaces: **iGaming and marketing**, and **Betting**.
 | Page | What it answers |
 |---|---|
 | Today | What happened in 24 hours, plus the morning digest with an archive |
-| Signals | Where independent sources meet: packed bubbles sized by how many sources covered the same story |
+| Signals | Stories that several independent sources covered, grouped by the topics in that window |
 | Weekly report | What is moving and what to test next week |
 | Insights | Separate findings with category, evidence, usefulness 1-5 and links to the messages |
-| Trends | Topics and GEOs against last week, over 8 weeks, and in how many chats |
+| Trends | Topics and GEOs against last week, over 8–26 weeks or all stored history, and in how many chats |
 | Posts | Posts that beat their own channel's usual views |
 | Advertisers | Who buys attention in these chats and with what offer |
 | Search | Full text of all messages and comments |
@@ -22,7 +22,7 @@ channels. Two separate spaces: **iGaming and marketing**, and **Betting**.
 ## Deploy on Railway
 
 1. Push this folder to a private repo and create a service from it.
-2. Attach a **volume mounted at `/data`**. The database, sessions and backups live there.
+2. Attach a **volume mounted at `/data`**. The database, sessions and backups live there. Without that volume a Railway redeploy wipes the database; Settings shows a warning and an admin can download a backup.
 3. Set `SECRET_KEY`, `ADMIN_LOGIN`, `ADMIN_PASSWORD`, `ANTHROPIC_API_KEY`. Optional X/Threads values are listed under Sources.
 4. Open the public domain, sign in, go to **Settings → System → Check connections**. It makes real calls to Telegram,
    Claude and the bot, and names whatever is wrong.
@@ -87,7 +87,8 @@ also look for Russian equivalents of the query. The interface is in English and 
 - **Hidden markets** (same place, default RU): posts, insights, trends and digests skip news about these countries' home markets. Anything that also
   names another country or a platform stays. Search and the advertisers list still show everything. For Russia a word rule works on old and new
   posts at once; for other countries it relies on what the AI tagged.
-- **Posts** shows only posts with at least 1.2 times the channel's usual views. **Trends** hides topics one chat raised once.
+- **Posts** shows only posts with at least 1.2 times the channel's usual views. **Trends** hides topics one chat raised once in **Active now**. **All history** keeps a topic that hit that bar in any week of the selected window, with its peak week.
+- **Signals** builds topics from the tags, categories, GEOs and title terms already stored for the selected Space and dates. Nothing is hardcoded, and the page does not call the AI.
 
 ## Reposts
 
@@ -119,7 +120,7 @@ accounts and automatic routes. Changes are logged in Settings → System.
 
 - A backup is made nightly in `/data/backups`, the last 7 are kept. They are on the same volume, so copy one elsewhere from
   time to time. To restore: stop the service, replace `/data/radar.db`, delete `radar.db-wal` and `radar.db-shm`, start.
-- Raw messages older than `RETENTION_DAYS` are removed, except those an insight cites.
+- Raw messages older than `RETENTION_DAYS` are removed, except those an insight cites. Insights, tags and digests stay, so past themes remain available.
 - A job that fails 3 times in a row is reported to `ALERT_CHAT_ID`.
 - If web channels suddenly fail, Telegram has probably changed its page: see `app/parser.py`.
 - New columns or tables: append a migration to `MIGRATIONS` in `app/db.py`, never edit an old one.

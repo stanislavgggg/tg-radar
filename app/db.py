@@ -182,10 +182,8 @@ def save_messages(source_id, items, parent_id=None, is_comment=0):
     return new
 
 
-def backup(keep=7):
-    d = os.path.join(os.path.dirname(os.path.abspath(config.DB_PATH)), "backups")
-    os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, time.strftime("radar-%Y%m%d.db"))
+def snapshot(path):
+    """Safe SQLite copy. VACUUM INTO needs the destination file not to exist."""
     if os.path.exists(path):
         os.remove(path)
     c = sqlite3.connect(config.DB_PATH)
@@ -193,13 +191,63 @@ def backup(keep=7):
         c.execute("VACUUM INTO ?", (path,))
     finally:
         c.close()
+    return path
+
+
+def backup(keep=7):
+    d = os.path.join(os.path.dirname(os.path.abspath(config.DB_PATH)), "backups")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, time.strftime("radar-%Y%m%d.db"))
+    snapshot(path)
     for old in sorted(f for f in os.listdir(d) if f.startswith("radar-"))[:-keep]:
         os.remove(os.path.join(d, old))
     return path
 
 
+def _covers(path, mount):
+    if not mount:
+        return False
+    root = os.path.abspath(mount)
+    return path == root or path.startswith(root + os.sep)
+
+
+def _mount_for(path):
+    try:
+        lines = open("/proc/mounts", encoding="utf-8").read().splitlines()
+    except OSError:
+        return None
+    best = ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        mp = parts[1].replace("\\040", " ")
+        if path == mp or mp == "/" or path.startswith(mp.rstrip("/") + "/"):
+            if len(mp) > len(best):
+                best = mp
+    return best or None
+
+
+def storage_status():
+    """Whether the SQLite file will survive a Railway redeploy."""
+    db_path = os.path.abspath(config.DB_PATH)
+    on_railway = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+    mount = (os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or "").strip()
+    persistent, warning = True, None
+    if on_railway:
+        persistent = _covers(db_path, mount)
+        if not persistent:
+            mounted = _mount_for(db_path)
+            persistent = bool(mounted and mounted != "/" and _covers(db_path, mounted))
+        if not persistent:
+            warning = "Database is on ephemeral storage and will reset on redeploy — mount a Railway Volume at `/data`"
+    return {"storage_persistent": persistent, "volume_warning": warning, "db_path": db_path, "on_railway": on_railway,
+            "volume_mount": mount or None}
+
+
 def cleanup():
-    """Old raw messages go, except those an insight or a draft still refers to."""
+    """Old raw messages go, except those an insight or a draft still refers to.
+    Insights, insight tags and digests stay, so past themes and trends remain available."""
     n = run("DELETE FROM messages WHERE ts<? AND id NOT IN(SELECT message_id FROM insight_sources) AND id NOT IN(SELECT message_id FROM drafts) "
             "AND id NOT IN(SELECT parent_id FROM messages WHERE parent_id IS NOT NULL AND id IN(SELECT message_id FROM insight_sources))",
             (now() - config.RETENTION_DAYS * 86400,))
